@@ -32,6 +32,11 @@ def _load_model(path: str):
 
 qm = _load_model(MODULE_PATH)
 _REPORT_FILE = None
+_MARK = {'ok': 0, 'flag': 0, 'fail': 0}
+_STEP_RESULTS: list = []
+_FAIL_TOKENS = ('❌', 'FAIL', 'CRASH')        # a definite failure: decides the exit code
+_FLAG_TOKENS = ('✗',)                         # a criterion flag (table cells, diagnostics): reported, but not a failed assertion
+_OK_TOKENS = ('✓', 'PASS')
 
 _SCF_STATIONARITY_TOL : float = 5e-5                # |M_c − M_BdG,c| stationarity tolerance at the converged SCF fixed point (eV·site).
 _CHI_TAU_ABS_FLOOR    : float = 1e-5                # eV⁻¹ — absolute floor under the relative-error denominator in the χ_τ Richardson/nonlinearity tests; without it, a genuinely small ∂⟨B1g⟩/∂Q signal gets its relative error amplified by ordinary SCF/μ-root-find noise and is spuriously zeroed. Starting point only — tune against the actual scatter observed in cd_sc/cd_n for repeated/neighbouring evaluations.
@@ -41,6 +46,7 @@ _D4H_IRREPS = (('A1g', 1), ('A2g', 1), ('B1g', 1), ('B2g', 1), ('Eg', 2), ('A1u'
 _D2H_IRREPS = (('Ag', 1), ('B1g', 1), ('B2g', 1), ('B3g', 1), ('Au', 1), ('B1u', 1), ('B2u', 1), ('B3u', 1))
 _Q_B1 = np.diag([1.0, -1.0, 0.0])                          # x²−y²  quadratic form  (B1g of D4h, axes ∥ Cu–O bonds)
 _Q_B2 = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])   # xy
+_IRREP_CHAR = {c.name: qm._irrep_character(c.ff) for c in qm._PAIR_CHANNELS}                   # name -> (t, mx, my)
 
 def _open_test_log(path: str = "test_report.txt") -> str:
     """Create/overwrite the report file that _log()/_section() write to. Call once before running tests."""
@@ -59,12 +65,6 @@ def _close_test_log() -> None:
     if _REPORT_FILE is not None:
         _REPORT_FILE.close()
         _REPORT_FILE = None
-
-_MARK = {'ok': 0, 'flag': 0, 'fail': 0}
-_STEP_RESULTS: list = []
-_FAIL_TOKENS = ('❌', 'FAIL', 'CRASH')        # a definite failure: decides the exit code
-_FLAG_TOKENS = ('✗',)                         # a criterion flag (table cells, diagnostics): reported, but not a failed assertion
-_OK_TOKENS = ('✓', 'PASS')
 
 def _emit(line: str) -> None:
     """Raw write of one line to the report file (console if no file is open); no verdict counting."""
@@ -99,40 +99,230 @@ def _delta_vector(amps=None, dtype=float):
         v[qm._DELTA_NAMES.index(name)] = val
     return v
 
-def _cluster_36(t_pd, Delta_CT, U_dd, lambda_soc, Delta_tetra, Delta_B1g_static, Upp_ratio_bare, J_H_ratio, Z, ax: str = 'x', Q: float = 0.0, V_ddpi: float = 0.0, rho_dddelta: float = 0.0, M_axis: str = 'z', iso: bool = False) -> dict:
+def _sk_hybridisation(lmn, t):
+    """(T1, T2) = Slater–Koster p–d hybridisation blocks (6x6, spin included) of a straight TM–O–TM bond along the unit vector `lmn` (V_pdσ drops out for t2g).  Test-side mirror of the step that
+    ModelParams._cluster_kappas performs inline:  E = [_sk_pd_t2g(±lmn, V_pdσ/V_pdπ·t, t)],  T_i = kron(U_ORB·E_iᵀ, 1_2)."""
+    E = [qm._sk_pd_t2g(s * lmn[0], s * lmn[1], s * lmn[2], qm._SK_PDS_OVER_PDP * t, t) for s in (1.0, -1.0)]
+    return tuple(np.kron(qm._U_ORB @ e.T, np.eye(2)) for e in E)
+
+def _sk_dd_t2g(ax: str, V_ddpi: float, V_dddelta: float) -> np.ndarray:
+    """Direct d–d t2g hopping block (6x6 incl. spin, signed): real order (xz, yz, xy) = (ddπ, ddδ, ddπ) on an x bond, (ddδ, ddπ, ddπ) on a y bond (ddσ vanishes for t2g); same construction as ModelParams._cluster_kappas."""
+    d = [V_ddpi, V_dddelta, V_ddpi] if ax == 'x' else [V_dddelta, V_ddpi, V_ddpi]
+    return np.kron(qm._U_ORB @ np.diag(d).astype(complex) @ qm._U_ORB.conj().T, np.eye(2, dtype=complex))
+
+def _multiorbital_reference_vector(basis, u_local, u_offset, v_local, v_offset) -> np.ndarray:
+    """Normalised antisymmetrised two-hole Slater determinant |u>_(site offset u_offset) |v>_(site offset v_offset) in the 153-state basis (Kramers vectors embedded at the site offsets: 0 for d1, 12 for d2)."""
+    n_sp = max(max(st) for st in basis) + 1
+    u = np.zeros(n_sp, dtype=complex); u[u_offset:u_offset + 6] = u_local
+    v = np.zeros(n_sp, dtype=complex); v[v_offset:v_offset + 6] = v_local
+    vec = np.array([u[i] * v[j] - u[j] * v[i] for (i, j) in basis], dtype=complex)
+    return vec / np.linalg.norm(vec)
+
+def _d1d1_reference_basis(basis) -> np.ndarray:
+    """36-state d1d1 reference |a>_d1|b>_d2 spanning the complete six-state metal space on each site (orthonormal columns, Q-invariant V V† under any rotation within either metal space)."""
+    eye = np.eye(qm._N_ORB, dtype=complex)
+    V = np.column_stack([_multiorbital_reference_vector(basis, eye[a], 0, eye[b], 12) for a in range(qm._N_ORB) for b in range(qm._N_ORB)])
+    if not np.allclose(V.conj().T @ V, np.eye(qm._N_ORB ** 2), atol=1e-11):
+        raise RuntimeError("The d1-d1 reference basis is not orthonormal.")
+    return V
+
+def _bdc_heff(ev, ec, V36, label: str = "", verbose: bool = False) -> tuple:
+    """Energy-independent Bloch–des Cloizeaux H_eff of the 36 two-hole states with the largest weight on the reference space V36 (Löwdin/polar orthonormalisation Phi = U·Vh of the SVD C = U·diag(s)·Vh),
+    exactly as ModelParams._cluster_kappas does it.  Returns (H36, w_in, w_out): H36 Hermitian 36x36; w_in = smallest reference weight of the selected states, w_out = largest reference weight of the rejected ones."""
+    A = ec.conj().T @ V36
+    w = np.sum(np.abs(A) ** 2, axis=1)
+    sel = np.argsort(w)[::-1][:V36.shape[1]]
+    rej = np.ones(len(w), dtype=bool)
+    rej[sel] = False
+    w_in, w_out = float(np.min(w[sel])), float(np.max(w[rej], initial=0.0))
+    U, sv, Vh = np.linalg.svd(A[sel, :].conj().T, full_matrices=False)
+    if (not np.all(np.isfinite(sv))) or sv[-1] < 1e-10:
+        raise RuntimeError(f"The d1d1 Bloch–des Cloizeaux projection {label} is numerically rank-deficient.")
+    Phi = U @ Vh
+    H_eff = (Phi * ev[sel]) @ Phi.conj().T
+    if verbose:
+        _log(f"  BdC {label}: selected weight min {w_in:.4f}, rejected weight max {w_out:.4f}")
+    return 0.5 * (H_eff + H_eff.conj().T), w_in, w_out
+
+def _adjugate(A: np.ndarray) -> np.ndarray:
+    """Cofactor adjugate adj(A) (A·adj(A) = det(A)·1), by explicit minors: finite also for a singular A and independent of the SVD route that the model's RPA tables use."""
+    n = A.shape[0]
+    C = np.empty_like(A, dtype=float if np.isrealobj(A) else complex)
+    for i in range(n):
+        ri = [r for r in range(n) if r != i]
+        for j in range(n):
+            C[i, j] = (-1.0) ** (i + j) * np.linalg.det(A[np.ix_(ri, [c for c in range(n) if c != j])])
+    return C.T
+
+def _chi_rpa(rpa: dict) -> np.ndarray:
+    """Dressed susceptibility χ_RPA = M4⁻¹·χ₀ = adj(M4)·χ₀ / det(M4) (10x10: 9 spin⊗doublet channels (τ_x, τ_y, τ_z)⊗(Γ6, Γ7a, Γ7b), then Q) of one `_rpa_closure` result:
+    cofactor adjugate (independent of the model's SVD route) and the model's floor-regularised determinant rpa['det']."""
+    return _adjugate(rpa['M4']) @ rpa['chi0'] / rpa['det']
+
+def _chi_rpa_uncoupled(rpa: dict, V_JT_corr: float) -> np.ndarray:
+    """χ_RPA with the spin–Q blocks of χ₀ forced to zero (χ_SQ ≡ χ_QS ≡ 0): M4 = 1 − χ₀'·U is rebuilt with U = blockdiag(J_q, V_JT_corr) and regularised like the model's determinant (|det| ≥ max(_MATH_EPS, 1e-4·‖M4‖))."""
+    n = qm._N_SPIN_CHANNELS
+    chi0 = rpa['chi0'].copy()
+    chi0[:n, n] = 0.0
+    chi0[n, :n] = 0.0
+    U = np.zeros((n + 1, n + 1))
+    U[:n, :n] = rpa['J_q']
+    U[n, n] = float(V_JT_corr)
+    M4 = np.eye(n + 1) - chi0 @ U
+    det = float(np.linalg.det(M4))
+    floor = max(qm._MATH_EPS, 1e-4 * float(np.linalg.norm(M4)))
+    det_safe = (math.copysign(floor, det) if det != 0.0 else floor) if abs(det) < floor else det
+    return _adjugate(M4) @ chi0 / det_safe
+
+def _vertex_blocks(J_q: np.ndarray, chiR: np.ndarray, V_JT_corr: float) -> tuple:
+    """RPA pairing-vertex building blocks at one q from the dressed 10x10 χ_RPA (the model's `_rpa_vertex_tables`):  Ξ = −J·χ_RPA[:9, :9]·J (9x9, symmetrised),  Ξ_c = 2·V_JT·(J·χ_RPA[:9, Q]) (9,),  V_jt = V_JT + V_JT²·χ_RPA[Q, Q]."""
+    n = qm._N_SPIN_CHANNELS
+    Xi = -J_q @ chiR[:n, :n] @ J_q
+    Xi = 0.5 * (Xi + Xi.T)
+    Xc = 2.0 * V_JT_corr * (J_q @ chiR[:n, n])
+    Vjt = V_JT_corr + V_JT_corr ** 2 * chiR[n, n]
+    return Xi, Xc, float(Vjt)
+
+def _g_pair_table(fs_pts: np.ndarray) -> tuple:
+    """(i_idx, j_idx, unique_q, inv_all): upper-triangle pair list of the FS sample and the canonical q-table over ALL group images g ∈ G = {E, T_Q} × D2h,  q_g = k_i − g·k_j (continuous action
+    qm._g_apply, folded into (−π, π], keyed by (|q_x|, |q_y|) on the integer grid qm._Q_UNIQUE_SCALE).  inv_all[g, pair] indexes unique_q.  This is the table compute_pairing_kernel_and_build_cache builds
+    inline (it replaces the former identity-only `_unique_q_pairs`);  inv_all[0] is the identity element."""
+    i_idx, j_idx = np.triu_indices(len(fs_pts))
+    keys = []
+    for op in qm._G_OPS:
+        gx, gy = qm._g_apply(op, fs_pts[:, 0], fs_pts[:, 1])
+        q_raw = np.column_stack((fs_pts[i_idx, 0] - gx[j_idx], fs_pts[i_idx, 1] - gy[j_idx]))
+        keys.append(np.abs(np.rint(((q_raw + np.pi) % (2.0 * np.pi) - np.pi) * qm._Q_UNIQUE_SCALE)).astype(np.int64))
+    u_int, inv_all = np.unique(np.concatenate(keys, axis=0), axis=0, return_inverse=True)
+    inv_all = np.asarray(inv_all).reshape(len(qm._G_OPS), len(i_idx))
+    unique_q = (u_int.astype(np.float64) / qm._Q_UNIQUE_SCALE + np.pi) % (2.0 * np.pi) - np.pi
+    return i_idx, j_idx, unique_q, inv_all
+
+@contextlib.contextmanager
+def _scaled_exchange(p, scale: float):
+    """Temporarily replace `p.exchange_tensors` (the NN pseudospin exchange tensors J̃x/y of the three doublets from which `_rpa_closure` builds J_q) by scale × the original tensors: scale = 0 switches the spin
+    exchange off (J_q ≡ 0), a small scale is the weak-coupling limit.  On exit the instance attribute is removed again (the class method is back), so nothing leaks into later steps or memo keys."""
+    orig = p.exchange_tensors
+    had_attr = 'exchange_tensors' in vars(p)
+    def _scaled(Q, g_J, _orig=orig, _s=float(scale)):
+        Jx, Jy = _orig(Q, g_J)
+        return _s * Jx, _s * Jy
+    p.exchange_tensors = _scaled
+    try:
+        yield
+    finally:
+        if had_attr:
+            p.exchange_tensors = orig
+        else:
+            del p.exchange_tensors
+
+def _tau_ops(solver) -> np.ndarray:
+    """(9, 24, 24) Nambu pseudospin vertices τ_a⊗P_Γc in the order of the 10x10 RPA basis (axis-major, doublet-minor: index a·3 + c, a over qm._SPIN_AXES, c over (Γ6, Γ7a, Γ7b)), exactly the list
+    `_rpa_closure` and `compute_pairing_kernel_and_build_cache` use (τ_a = σ_a/2)."""
+    return np.asarray([solver.Tau_nambu_channels[ax][c] for ax in qm._SPIN_AXES for c in range(qm._N_CHANNELS)], dtype=complex)
+
+def _fs_doublets(E_k: tuple) -> tuple:
+    """Particle-block Kramers-pair accessor of the pair vertex, re-implemented from the documented recipe of compute_pairing_kernel_and_build_cache (`_doublet`):  at Δ = 0 the BdG problem is block-diagonal in
+    particle / hole, the Nambu spin and ∂H/∂Q vertices are block-diagonal too, so a mixed particle/hole pair would give zero matrix elements; hence the pair of band b is the b-th smallest-|E| Kramers pair among
+    the PARTICLE-like eigenvectors (particle weight > 1/2), taken at both vertex ends, with the hole block zeroed and the pair renormalised.  k-points without an exact particle/hole split fall back to the
+    positive-energy pair.  Returns (doublet(k_idx, band_idx) -> (P, 24, 2), part_ok (N_k,))."""
+    ev, ec = E_k
+    half = qm._N_BDG // 2
+    cols = np.argsort(ev, axis=1, kind="stable")[:, -half:]
+    pair_cols = cols.reshape(ev.shape[0], qm._N_ORB, 2)
+    is_part = np.sum(np.abs(ec[:, :half, :]) ** 2, axis=1) > 0.5
+    ord_part = np.lexsort((ev, np.where(is_part, np.abs(ev), np.inf)), axis=1)[:, :half].reshape(ev.shape[0], qm._N_ORB, 2)
+    part_ok = np.sum(is_part, axis=1) == half
+    ord_part = np.where(part_ok[:, None, None], ord_part, pair_cols)
+    def doublet(k_idx, band_idx):
+        u = np.take_along_axis(ec[k_idx], ord_part[k_idx, band_idx][:, None, :], axis=2).copy()
+        keep = part_ok[k_idx]
+        if np.any(keep):
+            u[keep, half:, :] = 0.0
+            u[keep] = u[keep] / np.maximum(np.sqrt(np.sum(np.abs(u[keep]) ** 2, axis=1, keepdims=True)), 1e-300)
+        return u
+    return doublet, part_ok
+
+def _g_images(fs_idx: np.ndarray, band: np.ndarray, doublet) -> tuple:
+    """Per group element g ∈ G = {E, T_Q} × D2h (qm._G_OPS order): the Kramers pair `u_img[g]` (N_fs, 24, 2) and the full-BZ grid index `idx_img[g]` of the image k_j → g·k_j on the discrete grid; the T_Q image is
+    the actual BdG state at k + (π, π) with the same band index (the sublattice phase is carried by that state)."""
+    NK = qm._NK
+    fs_ix, fs_iy = fs_idx % NK, fs_idx // NK
+    u_img, idx_img = [], []
+    for (t, mx, my) in qm._G_OPS:
+        sh = NK // 2 if t == -1 else 0
+        idx_g = ((my * fs_iy + sh) % NK) * NK + ((mx * fs_ix + sh) % NK)
+        idx_img.append(idx_g)
+        u_img.append(doublet(idx_g, band))
+    return u_img, idx_img
+
+def _pair_vertex_rows(solver, tables: tuple, V_cap: float, spin_ops: np.ndarray, u_left: np.ndarray, u_right: np.ndarray, dHdQ: np.ndarray, k_left: np.ndarray, k_right: np.ndarray, ig: np.ndarray, rows_i: np.ndarray, rows_j: np.ndarray, chunk: int = 4096) -> np.ndarray:
+    """Pair vertex of the FS-row pairs (rows_i[p], rows_j[p]) for ONE group element, assembled as compute_pairing_kernel_and_build_cache does:  V = [Σ_cd Ξ_cd G_cd,  g_JT V_jt,  Σ_c g_cx,c Ξ_c]  with the
+    one-particle form factors of the Kramers pairs u_left[rows_i] (at k_i) and u_right[rows_j] (at the group image of k_j):  M_c = u_j† τ_c u_i (nine channels), M_Q = u_j† ½(∂H/∂Q|_{k_i} + ∂H/∂Q|_{g k_j}) u_i / g_JT,
+    G_cd = ½ Tr[M_c† M_d],  g_JT = ½ Tr[M_Q† M_Q],  g_cx,c = Re ½ Tr[M_c† M_Q]; (Ξ, Ξ_c, V_jt) = `tables` indexed by `ig` (unique-q index of every pair); a pair whose |ΣV| exceeds V_cap is rescaled to V_cap.
+    k_left / k_right: full-BZ grid index of every row (for ∂H/∂Q).  Returns the (3, P) array [spin, JT, cross]."""
+    Xi, Xc, Vjt = tables
+    P = len(rows_i)
+    out = np.empty((3, P))
+    for lo in range(0, P, chunk):
+        sl = slice(lo, min(lo + chunk, P))
+        ri, rj = rows_i[sl], rows_j[sl]
+        ui, uj = u_left[ri], u_right[rj]
+        q_i = 0.5 * (dHdQ[k_left[ri]] + dHdQ[k_right[rj]])
+        Mc = np.stack([np.einsum('pam,ab,pbn->pmn', uj.conj(), op, ui, optimize=True) for op in spin_ops], axis=1)        # (P, 9, 2, 2)
+        MQ = np.einsum('pam,pab,pbn->pmn', uj.conj(), q_i, ui, optimize=True) / solver.g_JT_bare                       # (P, 2, 2)
+        G = 0.5 * np.einsum('pcmn,pdmn->pcd', Mc.conj(), Mc, optimize=True)
+        g_jt = 0.5 * np.einsum('pmn,pmn->p', MQ.conj(), MQ, optimize=True).real
+        g_cx = (0.5 * np.einsum('pcmn,pmn->pc', Mc.conj(), MQ, optimize=True)).real
+        igs = ig[sl]
+        V = np.stack([np.einsum('pcd,pcd->p', Xi[igs], G, optimize=True).real, g_jt * Vjt[igs], np.einsum('pc,pc->p', g_cx, Xc[igs], optimize=True)])
+        tot = V.sum(axis=0)
+        over = np.abs(tot) > V_cap
+        if np.any(over):
+            V[:, over] *= V_cap / np.abs(tot[over])
+        out[:, sl] = V
+    return out
+
+def _cluster_36(t_pd, Delta_CT, U_dd, lambda_soc, Delta_tetra, Delta_B1g_static, Upp_ratio_bare, J_H_ratio, Z, ax: str = 'x', Q: float = 0.0, V_ddpi: float = 0.0, rho_dddelta: float = 0.0, M_axis: str = 'z') -> dict:
     """One d1–p–d2 cluster ED and its 36-state d¹d¹ Bloch–des Cloizeaux H_eff, mirroring ModelParams._cluster_kappas for ONE bond (ax = 'x' | 'y', B1g strain Q: the x bond shortens for Q > 0):
-    ligand hopping t = t_pd·(d0/(d0 ∓ Q))^(n/2) through the Slater–Koster blocks, direct dd hopping `_sk_dd_t2g(ax, V_ddπ, ρ·V_ddπ)` (Q-independent), full Kanamori interaction.
-    iso = True: the legacy orbital-isotropic cluster (T = None, density-density Kanamori, no direct dd) — a symmetry-reduced reference, NOT what the model uses."""
+    ligand hopping t = t_pd·(d0/(d0 ∓ Q))^(n/2) through the Slater–Koster blocks, direct dd hopping `_sk_dd_t2g(ax, V_ddπ, ρ·V_ddπ)` (Q-independent), full Kanamori interaction.  The Slater–Koster / dd / reference-space / Bloch–des Cloizeaux steps are re-implemented in this file (the model performs them inline in `_cluster_kappas`)."""
     H_soc_cf, Lx, Ly, _Lz, LS = qm._t2g_soc_cf_operators(lambda_soc, Delta_tetra, Delta_B1g_static)
     ev_s, ec_s = np.linalg.eigh(H_soc_cf)
     B1g = Lx @ Lx - Ly @ Ly
     G6, G7a, G7b = qm._get_G6_G7a_G7b(ev_s, ec_s, LS, B1g)
     U_pp = (Upp_ratio_bare * U_dd) / (1.0 + 0.5 * Z * t_pd ** 2 / (Delta_CT * (Delta_CT + U_dd)))
     J_H = J_H_ratio * U_dd
-    if iso:
-        t, kw = t_pd, {}
-    else:
-        t = t_pd * (qm._BOND_LENGTH_D0 / (qm._BOND_LENGTH_D0 - (1.0 if ax == 'x' else -1.0) * Q)) ** (0.5 * qm._HOP_PI_DIST_EXP)
-        kw = dict(T=qm._sk_hybridisation((1.0, 0.0, 0.0) if ax == 'x' else (0.0, 1.0, 0.0), t), W=qm._kanamori_pairs(U_dd, J_H), T_dd=qm._sk_dd_t2g(ax, V_ddpi, rho_dddelta * V_ddpi))
-    H, basis = qm._multiorbital_2hole_hamiltonian(t, Delta_CT, H_soc_cf, U_dd, U_pp, J_H, **kw)
+    t = t_pd * (qm._BOND_LENGTH_D0 / (qm._BOND_LENGTH_D0 - (1.0 if ax == 'x' else -1.0) * Q)) ** (0.5 * qm._HOP_PI_DIST_EXP)
+    H, basis = qm._multiorbital_2hole_hamiltonian(t, Delta_CT, H_soc_cf, U_dd, U_pp, J_H, T=_sk_hybridisation((1.0, 0.0, 0.0) if ax == 'x' else (0.0, 1.0, 0.0), t), W=qm._kanamori_pairs(U_dd, J_H), T_dd=_sk_dd_t2g(ax, V_ddpi, rho_dddelta * V_ddpi))
     ev, ec = np.linalg.eigh(H)
-    V36 = qm._d1d1_reference_basis(basis)
-    H36, w_in, w_out = qm._bdc_heff(ev, ec, V36, f"cluster[{ax}]", verbose=False)
+    V36 = _d1d1_reference_basis(basis)
+    H36, w_in, w_out = _bdc_heff(ev, ec, V36, f"cluster[{ax}]", verbose=False)
     return dict(H36=H36, w_in=w_in, w_out=w_out, basis=basis, evals=ev, evecs=ec, V36=V36, G6=G6, G7a=G7a, G7b=G7b, B1g=B1g, U_pp=U_pp, S_full=qm._S_FULL[M_axis], H_soc_cf=H_soc_cf)
 
+def _cluster_c_tensors_of(cl: dict) -> np.ndarray:
+    """(3, 3, 3) symmetrised pseudospin exchange tensors c_ab of the Kramers doublets (Γ6, Γ7a, Γ7b) of one cluster (H4 = Σ c_ab σ_a⊗σ_b; J̃_ab = 4·c_ab acts on τ = σ/2), with the model's own projection function."""
+    return qm._intra_doublet_kappa(cl['H36'], [('G6', cl['G6']), ('G7a', cl['G7a']), ('G7b', cl['G7b'])], cl['S_full'])[1]
+
 def _cluster_kappas_of(cl: dict) -> tuple:
-    """(κ(Γ6, Γ7a, Γ7b), κ_cross(7a, 7b)) of one cluster, with the model's own projection functions."""
-    return (qm._intra_doublet_kappa(cl['H36'], [('G6', cl['G6']), ('G7a', cl['G7a']), ('G7b', cl['G7b'])], cl['S_full']),
-            qm._cross_doublet_kappas(cl['H36'], cl['G6'], [(cl['G7a'], '7a'), (cl['G7b'], '7b')], cl['B1g']))
+    """(κ_axis(Γ6, Γ7a, Γ7b), κ_cross(7a, 7b)) of one cluster, with the model's own projection functions (qm._intra_doublet_kappa returns the pair (κ_axis, c_ab); the tensors: `_cluster_c_tensors_of`)."""
+    kap, _c = qm._intra_doublet_kappa(cl['H36'], [('G6', cl['G6']), ('G7a', cl['G7a']), ('G7b', cl['G7b'])], cl['S_full'])
+    return kap, qm._cross_doublet_kappas(cl['H36'], cl['G6'], [(cl['G7a'], '7a'), (cl['G7b'], '7b')], cl['B1g'])
+
+def _kappa_vector(Q: float, pars: tuple, **kw) -> np.ndarray:
+    """Standalone 64-component κ(Q) vector in the layout of ModelParams._cluster_kappas(Q) / _kappa_Q(Q):  [κ_axis,x (3), κ_axis,y (3), c_x (27), c_y (27), κ^B1g_x (2), κ^B1g_y (2)];
+    `pars` as in `_cluster_36`, `kw` = `_kappa_args(p)` (V_ddpi, rho_dddelta, M_axis).  One cluster ED per bond direction."""
+    cl = {ax: _cluster_36(*pars, ax=ax, Q=Q, **kw) for ax in 'xy'}
+    kx, bx = _cluster_kappas_of(cl['x'])
+    ky, by = _cluster_kappas_of(cl['y'])
+    return np.concatenate([kx, ky, _cluster_c_tensors_of(cl['x']).ravel(), _cluster_c_tensors_of(cl['y']).ravel(), bx, by])
 
 def _extract_all_kappas(t_pd, Delta_CT, U_dd, lambda_soc, Delta_tetra, Delta_B1g_static, Upp_ratio_bare, J_H_ratio, Z, bond: str = 'xy', M_axis: str = 'z', Q: float = 0.0, V_ddpi: float = 0.0, rho_dddelta: float = 0.0):
     """
     Standalone superexchange extraction mirroring ModelParams._cluster_kappas (one ED per bond direction, κ from the 36-state d¹d¹ Bloch–des Cloizeaux H_eff).
-    bond = 'x' | 'y' one bond;  'xy' mean of both (the model's kappa_doublets / kappa_cross at Q);  'iso' the legacy orbital-isotropic cluster (see _cluster_36).
+    bond = 'x' | 'y' one bond;  'xy' mean of both (the model's kappa_doublets / kappa_cross at Q).
     Returns (G6, G7a, G7b, kappa_doublets(3,), kappa_cross(2,), B1g_t2g, basis, evals_2hole, evecs_2hole, U_pp); basis / evals / evecs belong to the FIRST bond of `bond`.
     """
-    cls = [_cluster_36(t_pd, Delta_CT, U_dd, lambda_soc, Delta_tetra, Delta_B1g_static, Upp_ratio_bare, J_H_ratio, Z, ax='x', Q=Q, M_axis=M_axis, iso=True)] if bond == 'iso' else \
-          [_cluster_36(t_pd, Delta_CT, U_dd, lambda_soc, Delta_tetra, Delta_B1g_static, Upp_ratio_bare, J_H_ratio, Z, ax=b, Q=Q, V_ddpi=V_ddpi, rho_dddelta=rho_dddelta, M_axis=M_axis) for b in bond]
+    cls = [_cluster_36(t_pd, Delta_CT, U_dd, lambda_soc, Delta_tetra, Delta_B1g_static, Upp_ratio_bare, J_H_ratio, Z, ax=b, Q=Q, V_ddpi=V_ddpi, rho_dddelta=rho_dddelta, M_axis=M_axis) for b in bond]
     ks = [_cluster_kappas_of(c) for c in cls]
     c0 = cls[0]
     return c0['G6'], c0['G7a'], c0['G7b'], np.mean([k[0] for k in ks], axis=0), np.mean([k[1] for k in ks], axis=0), c0['B1g'], c0['basis'], c0['evals'], c0['evecs'], c0['U_pp']
@@ -237,14 +427,14 @@ def _scf_vertex_params(solver, target_doping: float, M: np.ndarray, Q: float, De
         E = _bdg_eig(solver, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
         J_A1g_diag, J_B1g_7a, J_B1g_7b = _exch(p, Q, g_J)
         tx_bare, ty_bare = p.effective_hopping_anisotropic(Q)
-        J_eff = qm._m2_weighted_J(p._exchange_J_q(J_A1g_diag, np.pi, np.pi), M)
+        J_eff = qm._m2_weighted_J(p._exchange_J_q(Q, g_J, np.pi, np.pi), M)
         chi_in, chi_used, chi_new = 0.0, 0.0, 0.0
         for _ in range(_VP_MAX_PASSES if gapped else 1):
             chi_used = chi_in                                            # the χ_QQ this pass builds the vertex with (reported back)
             Gamma_M, F_cluster, V_JT_corr, V_cap, _F_can = solver._make_vertex_params(target_doping, M, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, 0.0, E, vc)
             if not gapped:
                 break
-            chi_new = float(solver._rpa_closure(M, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, np.zeros(2), Gamma_M, J_A1g_diag, V_JT_corr, E, True)['chi_QQ'])
+            chi_new = float(solver._rpa_closure(M, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, np.zeros(2), Gamma_M, V_JT_corr, E, True)['chi_QQ'])
             if abs(chi_new - chi_used) <= _VP_CHI_TOL * max(1.0, abs(chi_new)):
                 break
             chi_in = chi_new
@@ -261,25 +451,25 @@ def _build_vertex_cache(solver, target_doping: float, M: np.ndarray, Q: float, D
     key = (_solver_fp(solver), float(target_doping).hex(), _state_key(M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J))
     def build():
         vp = _scf_vertex_params(solver, target_doping, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
-        return solver.compute_pairing_kernel_and_build_cache(target_doping, M, Q, mu, g_t, g_J, vp['J_A1g_diag'], vp['Gamma_M'], vp['V_JT_corr'], vp['V_cap'])
+        return solver.compute_pairing_kernel_and_build_cache(target_doping, M, Q, mu, g_t, g_J, vp['Gamma_M'], vp['V_JT_corr'], vp['V_cap'])
     return _memo('kernel', key, build)
 
 def _build_fs_context(solver, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67_vec: np.ndarray, n_kspace: float, mu: float, g_t: float, g_J: float) -> dict:
-    """Shared FS setup of one state: the normal-state FS sample, its unique q-pairs and the BdG eigenpairs of the (Δ, F67)-dressed H(k)."""
+    """Shared FS setup of one state: the normal-state FS sample, its G-capable unique q-table (identity pairs: `inv_idx` = inv_all[0]) and the BdG eigenpairs of the (Δ, F67)-dressed H(k)."""
     key = (_solver_fp(solver), _state_key(M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J))
     def build():
         vbdg = solver._get_vbdg()
-        fs_pts, vF_vec, fs_idx, weights = solver._get_fs_points(M, Q, mu, g_t, g_J)
+        fs_pts, vF_vec, fs_idx, fs_band_idx, weights = solver._get_fs_points(M, Q, mu, g_t, g_J)
         N_fs = len(fs_pts)
         vF_mag = np.linalg.norm(vF_vec, axis=1) if N_fs else np.zeros(0)
         i_idx = j_idx = np.zeros(0, dtype=int)
         unique_q = np.zeros((0, 2))
-        inv_idx = np.zeros(0, dtype=int)
+        inv_all = np.zeros((len(qm._G_OPS), 0), dtype=int)
         if N_fs > 0:
-            i_idx, j_idx, unique_q, inv_idx = qm._unique_q_pairs(fs_pts)
+            i_idx, j_idx, unique_q, inv_all = _g_pair_table(fs_pts)
         ev_n, ec_n = _bdg_eig(solver, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
-        return {'vbdg': vbdg, 'M': M, 'Q': Q, 'n_kspace': n_kspace, 'mu': mu, 'g_t': g_t, 'g_J': g_J, 'fs_pts': fs_pts, 'vF_vec': vF_vec, 'vF_mag': vF_mag, 'fs_idx': fs_idx, 'weights': weights,
-                'N_fs': N_fs, 'i_idx': i_idx, 'j_idx': j_idx, 'unique_q': unique_q, 'inv_idx': inv_idx, 'n_q': len(unique_q), 'ev_n': ev_n, 'ec_n': ec_n}
+        return {'vbdg': vbdg, 'M': M, 'Q': Q, 'n_kspace': n_kspace, 'mu': mu, 'g_t': g_t, 'g_J': g_J, 'fs_pts': fs_pts, 'vF_vec': vF_vec, 'vF_mag': vF_mag, 'fs_idx': fs_idx, 'fs_band_idx': fs_band_idx, 'weights': weights,
+                'N_fs': N_fs, 'i_idx': i_idx, 'j_idx': j_idx, 'unique_q': unique_q, 'inv_all': inv_all, 'inv_idx': inv_all[0], 'n_q': len(unique_q), 'ev_n': ev_n, 'ec_n': ec_n}
     return _memo('ctx', key, build)
 
 @dataclass(frozen=True)
@@ -308,10 +498,9 @@ def _make_point(M, Q, Delta_vec, Quad67_vec, n, mu, g_t, g_J, g_Das, g_Dad, g_Db
                   float(g_t), float(g_J), float(g_Das), float(g_Dad), float(g_Dbd), None if cache is None else _freeze(cache))
 
 def _susceptibilities_sc(solver, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67_vec: np.ndarray, n_kspace: float, mu: float, g_t: float, g_J: float, q: np.ndarray, Gamma_M: np.ndarray, E_k_cache: tuple, apply_diamagnetic_QQ: bool = False, dHdQ_precomputed=None):
-    """(χ_SS, χ_SQ, χ_SQ, χ_QQ) of the PRODUCTION closure solver._rpa_closure (matrix Moriya damping Γ_M + PSD projection of the 4x4 χ0): there is no second copy of that logic here.
-    J_q and V_JT_corr enter only its determinant / Stoner factor, never the susceptibilities, so neutral values are passed."""
-    J_A1g_diag = solver.p.exchange_channels(Q, g_J)[0]
-    r = solver._rpa_closure(M, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, q, Gamma_M, J_A1g_diag, 0.0, E_k_cache, apply_diamagnetic_QQ, dHdQ_precomputed)
+    """(χ_SS, χ_SQ, χ_SQ, χ_QQ) of the PRODUCTION closure solver._rpa_closure (matrix Moriya damping Γ_M + PSD projection of the 10x10 χ0 = 9 spin⊗doublet channels + JT): there is no second copy of that logic here.
+    V_JT_corr enters only the determinant, so a neutral value is passed; the model's own exchange tensors J_q enter the Stoner guard (it may rescale χ0_spin), exactly as in production."""
+    r = solver._rpa_closure(M, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, q, Gamma_M, 0.0, E_k_cache, apply_diamagnetic_QQ, dHdQ_precomputed)
     return r['chi_SS'], r['chi_SQ'], r['chi_SQ'], r['chi_QQ']
 
 def _kappa_B1g_vs_pair_phase(evals_2hole, evecs_2hole, basis, G6, D_ref, B1g_t2g, alphas, t2_floor_frac: float = 1e-6):
@@ -336,13 +525,13 @@ def _kappa_B1g_vs_pair_phase(evals_2hole, evecs_2hole, basis, G6, D_ref, B1g_t2g
         D_alpha = {k: D_ref[k] for k in D_ref}
         D_alpha['dn'] = D_ref['dn'] * np.exp(1j * alpha)
 
-        refs = [qm._multiorbital_reference_vector(basis, G6[a], 0, D_alpha[b], 12)
+        refs = [_multiorbital_reference_vector(basis, G6[a], 0, D_alpha[b], 12)
                 for a in ('up', 'dn') for b in ('up', 'dn')] \
-             + [qm._multiorbital_reference_vector(basis, D_alpha[a], 0, G6[b], 12)
+             + [_multiorbital_reference_vector(basis, D_alpha[a], 0, G6[b], 12)
                 for a in ('up', 'dn') for b in ('up', 'dn')]
         V = np.column_stack(refs)  # (153, 8)
 
-        # Löwdin projection (same as _cross_doublet_kappas)
+        # projection of the Γ6↔Γ7 block onto the B1g product form (same as _cross_doublet_kappas)
         d = V.shape[1]
         A = evecs_2hole.conj().T @ V
         w = np.sum(np.abs(A)**2, axis=1)
@@ -379,14 +568,23 @@ def _kappa_B1g_vs_pair_phase(evals_2hole, evecs_2hole, basis, G6, D_ref, B1g_t2g
         kappas = np.full_like(kappas, np.nan)
     return kappas, t2_vals
 
-def _inversion_permutation(fs_pts: np.ndarray, tol: float = 1e-8) -> tuple[np.ndarray, float]:
-    """perm[i] = index j with k_j ≡ −k_i (mod 2π); returns (perm, max residual).  Exact for the symmetry-closed sample of _get_fs_points."""
-    S = fs_pts[:, None, :] + fs_pts[None, :, :]
-    S = (S + np.pi) % (2.0 * np.pi) - np.pi                    # wrap k_i + k_j to (−π, π]
-    D = np.linalg.norm(S, axis=2)
-    perm = np.argmin(D, axis=1)
-    return perm, float(D[np.arange(len(fs_pts)), perm].max())
-
+def _inversion_permutation(fs_pts: np.ndarray, fs_band_idx: np.ndarray, tol: float = 1e-8) -> tuple[np.ndarray, float]:
+    """perm[i] = index of the state (−k_i mod 2π, SAME Kramers doublet) of the band-resolved FS sample; returns (perm, max residual).
+    residual = max |k_i + k_perm(i)| (wrapped) over the sample, or π if some image state is missing (the sample is then not inversion-closed)."""
+    NK = qm._NK
+    h = 2.0 * np.pi / NK
+    ix = np.round((fs_pts[:, 0] + np.pi) / h).astype(np.int64) % NK
+    iy = np.round((fs_pts[:, 1] + np.pi) / h).astype(np.int64) % NK
+    band = np.asarray(fs_band_idx, dtype=np.int64)
+    key = (ix * NK + iy) * qm._N_ORB + band
+    img = (((-ix) % NK) * NK + ((-iy) % NK)) * qm._N_ORB + band
+    lookup = {int(k): i for i, k in enumerate(key)}
+    perm = np.array([lookup.get(int(k), -1) for k in img], dtype=np.int64)
+    if np.any(perm < 0):
+        perm = np.where(perm < 0, np.arange(len(perm)), perm)
+        return perm, float(np.pi)
+    S = (fs_pts + fs_pts[perm] + np.pi) % (2.0 * np.pi) - np.pi
+    return perm, float(np.linalg.norm(S, axis=1).max())
 
 def _pair_irrep_analysis(solver, ctx: dict, blocks: dict[str, np.ndarray], tol: float = 1e-8, n_alpha: int = 72, verbose: bool = True) -> dict:
     """
@@ -658,8 +856,8 @@ def test_simulated_sc_state_diagnostic(solver, target_doping: float, M_sc: np.nd
     J_A1g_n, J_B1g_7a_n, J_B1g_7b_n = _exch(p, Q_normal, g_J)
     ev_n, ec_n = _bdg_eig(solver, M_normal, Q_normal, Delta_zero, Quad67_zero, n_kspace_n, mu_n, g_t, g_J)
 
-    _rpa_q0_n  = solver._rpa_closure(M_normal, Q_normal, Delta_zero, Quad67_zero, mu_n, g_t, g_J, np.zeros(2), pref_n.Gamma_M, J_A1g_n, pref_n.V_JT_corr, (ev_n, ec_n), True)
-    _rpa_afm_n = solver._rpa_closure(M_normal, Q_normal, Delta_zero, Quad67_zero, mu_n, g_t, g_J, np.array([np.pi, np.pi]), pref_n.Gamma_M, J_A1g_n, pref_n.V_JT_corr, (ev_n, ec_n), True)
+    _rpa_q0_n  = solver._rpa_closure(M_normal, Q_normal, Delta_zero, Quad67_zero, mu_n, g_t, g_J, np.zeros(2), pref_n.Gamma_M, pref_n.V_JT_corr, (ev_n, ec_n), True)
+    _rpa_afm_n = solver._rpa_closure(M_normal, Q_normal, Delta_zero, Quad67_zero, mu_n, g_t, g_J, np.array([np.pi, np.pi]), pref_n.Gamma_M, pref_n.V_JT_corr, (ev_n, ec_n), True)
     chi_SS_q0_n,  chi_QQ_q0_n  = _rpa_q0_n['chi_SS'],  _rpa_q0_n['chi_QQ']
     chi_SS_afm_n, chi_QQ_afm_n = _rpa_afm_n['chi_SS'], _rpa_afm_n['chi_QQ']
     det_q0_n, det_afm_n, stoner_n = _rpa_q0_n['det'], _rpa_afm_n['det'], _rpa_afm_n['stoner']
@@ -676,8 +874,8 @@ def test_simulated_sc_state_diagnostic(solver, target_doping: float, M_sc: np.nd
     else:
         ev_sc, ec_sc = _bdg_eig(solver, M_sc, Q_sc, Delta_vec, Quad67_vec, n_sc, mu_sc, g_t, g_J)
 
-    _rpa_q0_sc  = solver._rpa_closure(M_sc, Q_sc, Delta_vec, Quad67_vec, mu_sc, g_t, g_J, np.zeros(2), Gamma_M_sc, J_A1g_sc, V_JT_corr_sc, (ev_sc, ec_sc), True)
-    _rpa_afm_sc = solver._rpa_closure(M_sc, Q_sc, Delta_vec, Quad67_vec, mu_sc, g_t, g_J, np.array([np.pi, np.pi]), Gamma_M_sc, J_A1g_sc, V_JT_corr_sc, (ev_sc, ec_sc), True)
+    _rpa_q0_sc  = solver._rpa_closure(M_sc, Q_sc, Delta_vec, Quad67_vec, mu_sc, g_t, g_J, np.zeros(2), Gamma_M_sc, V_JT_corr_sc, (ev_sc, ec_sc), True)
+    _rpa_afm_sc = solver._rpa_closure(M_sc, Q_sc, Delta_vec, Quad67_vec, mu_sc, g_t, g_J, np.array([np.pi, np.pi]), Gamma_M_sc, V_JT_corr_sc, (ev_sc, ec_sc), True)
     chi_SS_sc_q0,   chi_SQ_sc_q0,   chi_QQ_sc_q0   = _rpa_q0_sc['chi_SS'],  _rpa_q0_sc['chi_SQ'],  _rpa_q0_sc['chi_QQ']
     chi_SS_sc_pipi, chi_SQ_sc_pipi, chi_QQ_sc_pipi = _rpa_afm_sc['chi_SS'], _rpa_afm_sc['chi_SQ'], _rpa_afm_sc['chi_QQ']
     det_q0_sc, det_afm_sc, stoner_sc = _rpa_q0_sc['det'], _rpa_afm_sc['det'], _rpa_afm_sc['stoner']
@@ -819,7 +1017,7 @@ def test_simulated_sc_state_diagnostic(solver, target_doping: float, M_sc: np.nd
     if ctx is not None and 'fs_pts' in ctx and len(ctx['fs_pts']) > 0:
         fs_pts, weights, vF_mag = ctx['fs_pts'], ctx['weights'], ctx['vF_mag']
     else:
-        fs_pts, vF_vec, _, weights = solver._get_fs_points(M_sc, Q_sc, mu_sc, g_t, g_J, False)
+        fs_pts, vF_vec, _, _, weights = solver._get_fs_points(M_sc, Q_sc, mu_sc, g_t, g_J, False)
         vF_mag = np.linalg.norm(vF_vec, axis=1) if len(fs_pts) > 0 else np.zeros(0)
 
     xi_nodal, vF_nodal = float('inf'), 0.0
@@ -1010,7 +1208,7 @@ def _bfs_line_search(solver, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J
     so the FS-point spectrum alone false-negatives on shifted zero-energy contours — hence the explicit line-search.
     """
     vbdg = solver._get_vbdg()
-    fs_pts, vF_vec, _, weights = solver._get_fs_points(M, Q, mu, g_t, g_J, True)
+    fs_pts, vF_vec, _, _, weights = solver._get_fs_points(M, Q, mu, g_t, g_J, True)
     if len(fs_pts) == 0 or float(np.sum(weights)) <= 0.0:
         return None if full else (float('nan'), float('nan'), 0)
 
@@ -1101,21 +1299,75 @@ def _pauli(a: str) -> np.ndarray:
 
 
 def _pauli_coeff(H, a, b):
-    """Coefficient of σ_a ⊗ σ_b in the 4×4 matrix H (the model no longer exports this helper)."""
+    """Coefficient of σ_a ⊗ σ_b in the 4×4 matrix H."""
     op = np.kron(_pauli(a), _pauli(b))
     return float(np.real(np.trace(op.conj().T @ H)) / 4.0)
 
 
-def _cluster_K_terms(solver, target_doping: float, M, Q: float, Delta_vec, Quad67, mu: float, g_t: float, g_J: float, schemes: tuple = ('full', 'mf', 'bare')) -> dict:
-    """5-point d²F/dQ² of the PER-SITE cluster free energy `solver._cluster_F` for the requested schemes, at the Q-consistent μ of the bulk density constraint and with the model's own Q step:
-        'full' = qm._CLUSTER_EXACT (exact intra-plaquette exchange)   'mf' = qm._CLUSTER_MF (ALL bonds at mean field)   'bare' = (False, 0.0) (no exchange at all)
-    `_cluster_F` already divides by _CLUSTER_SIZE, so the model's  Delta_K_cluster = K_full − K_MF  (no further division; the old helper divided a second time and was 4× too small)."""
+def _local_B1g_chi(solver, M, mu: float, g_t: float, g_J: float) -> float:
+    """Site-local static B1g bubble chi_loc (1/eV per site; Omega(Q) = -1/2 g_JT^2 Q^2 chi_loc) of the NORMAL-state bulk BdG at (M, Q = 0, mu) with the k-dependent JT form factor beta_k(Q = 0).
+    The model has no `_local_B1g_chi` (test-local mirror of the inline bubble of `_dF_cluster`) method any more: `_dF_cluster` evaluates this bubble inline (energy-binned spectral function, bin width `_CHI_LOC_BIN_KT * kT`) and adds back 1/2 (g_JT Q)^2 chi_loc.
+    Re-implemented HERE (np.add.at accumulation instead of the model's sparse matrices) from  chi_loc = 1/4 sum_{b,b'} K(e_b, e_b') Tr[B A_b B A_b'],  A_b = sum_{k, n in bin b} w_k beta_k P_kn  restricted to the same sublattice;
+    `test_lattice_stiffness_definitions` [2] compares the resulting Delta_K_cluster with the model's value, which fails if this mirror and `_dF_cluster` drift apart."""
+    M = np.atleast_1d(np.asarray(M, dtype=float))
+    cache = solver.__dict__.setdefault('_test_chi_loc_cache', {})
+    key = (M.tobytes(), float(mu), float(g_t), float(g_J), float(solver.kT))
+    if key in cache:
+        return cache[key]
+    N = qm._N_BDG
+    E, V = np.linalg.eigh(solver._get_vbdg()._build_H_stack(solver.k_points, M, 0.0, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J))
+    beta = np.asarray(solver.p.wave_function_weight(*solver.p.effective_hopping_anisotropic(0.0), solver.k_points[:, 0], solver.k_points[:, 1]), dtype=float)
+    idx = ((E - E.min()) / (qm._CHI_LOC_BIN_KT * solver.kT)).astype(int)
+    n_b = int(idx.max()) + 1
+    sub = np.repeat([0, 1, 0, 1], 6)                    # sublattice of each Nambu row: [Part_A, Part_B, Hole_A, Hole_B]
+    same_site = (sub[:, None] == sub[None, :])
+    A = np.zeros((n_b, N * N), dtype=complex)
+    w_b = np.zeros(n_b)
+    e_b = np.zeros(n_b)
+    step = max(1, 2_000_000 // N ** 3)
+    for k0 in range(0, len(E), step):
+        sl = slice(k0, min(k0 + step, len(E)))
+        P = (np.einsum('kan,kbn->knab', V[sl], V[sl].conj()) * same_site).reshape(-1, N * N)
+        ib = idx[sl].ravel()
+        wk = np.repeat(solver.k_weights[sl], N)
+        np.add.at(A, ib, (wk * np.repeat(beta[sl], N))[:, None] * P)
+        np.add.at(w_b, ib, wk)
+        np.add.at(e_b, ib, wk * E[sl].ravel())
+    keep = w_b > 0.0
+    A, e_b = A[keep], e_b[keep] / w_b[keep]
+    C = np.einsum('ab,nbc->nac', solver.B1g_24, A.reshape(-1, N, N))
+    T = (C.reshape(len(e_b), -1) @ np.swapaxes(C, 1, 2).reshape(len(e_b), -1).T).real
+    f = qm._fermi_function(e_b, solver.kT)[None, :]
+    Kk = qm._lehmann_kernel(f, f, e_b[None, :], e_b[None, :], qm._ETA_GRID_FLOOR * solver.p.t0, solver.kT)[0]
+    cache[key] = float(np.sum(Kk * T)) / 4.0
+    return cache[key]
+
+def _cluster_K_terms(solver, target_doping: float, M, Q: float, Delta_vec, Quad67, mu: float, g_t: float, g_J: float, schemes: tuple = ('full', 'full_off', 'mf_off', 'chi_term', 'matched')) -> dict:
+    """5-point d²F/dQ² of the terms of the per-site cluster correction ΔF_cluster (`_dF_cluster`; `_cluster_F` is already divided by _CLUSTER_SIZE) at the Q-consistent μ of the bulk density constraint, with the model's own Q step:
+        'full'     = F_exact, local JT on, averaged over the Gauss nodes of the thermal-FS β_k distribution (_CLUSTER_BETA_NODES; 1 node at Q = 0, where the JT term vanishes)
+        'full_off' = F_exact, local JT off (exchange correlations of the plaquette only)           'mf_off' = F_MF, local JT off (the mean-field reference of ΔF_cluster)
+        'chi_term' = ½ (g_JT·Q)² χ_loc(M, μ(Q))   the bulk site-local B1g bubble (β_k inside, `_local_B1g_chi` (test-local mirror of the inline bubble of `_dF_cluster`)) that the exact plaquette response replaces; absent at Q = 0
+        'matched'  = d²/dQ² [F_exact(on) − F_MF(off) + ½ (g Q)² χ_loc]  = the model's Delta_K_cluster, split as  matched = (full_off − mf_off) [exchange correlations] + (full − full_off + chi_term) [JT part]."""
     M = np.atleast_1d(np.asarray(M, dtype=float))
     h_Q, _ = qm._q_fd_step(Q)
     mu_at = solver._mu_cache(target_doping, M, Delta_vec, Quad67, mu, g_t, g_J)
     w = np.array([-1.0, 16.0, -30.0, 16.0, -1.0]) / (12.0 * h_Q ** 2)
-    sch = {'full': qm._CLUSTER_EXACT, 'mf': qm._CLUSTER_MF, 'bare': (False, 0.0)}
-    return {nm: float(w @ np.array([solver._cluster_F(M, Q + i * h_Q, Quad67, mu_at(Q + i * h_Q)[0], g_t, g_J, sch[nm], False)[0] for i in (-2, -1, 0, 1, 2)])) for nm in schemes}
+    Qs = [Q + i * h_Q for i in (-2, -1, 0, 1, 2)]
+    mus = [mu_at(q)[0] for q in Qs]
+
+    def F(nm, q, m):
+        nodes, wts, trw = solver._cluster_fs_quadrature(M, q, m, g_t, g_J, 1 if q == 0.0 else qm._CLUSTER_BETA_NODES)
+        if nm == 'mf_off':
+            return solver._cluster_F(M, q, Quad67, m, g_t, g_J, 0.0, trw, qm._CLUSTER_MF, False)[0]
+        if nm == 'full_off':
+            return solver._cluster_F(M, q, Quad67, m, g_t, g_J, 0.0, trw, qm._CLUSTER_EXACT, False)[0]
+        return sum(float(wt) * solver._cluster_F(M, q, Quad67, m, g_t, g_J, float(b), trw, qm._CLUSTER_EXACT, True)[0] for b, wt in zip(nodes, wts))
+    chi = lambda q, m: 0.0 if q == 0.0 else 0.5 * (solver.g_JT_bare * q) ** 2 * _local_B1g_chi(solver, M, m, g_t, g_J)
+    out = {nm: float(w @ np.array([F(nm, q, m) for q, m in zip(Qs, mus)])) for nm in schemes if nm in ('full', 'full_off', 'mf_off')}
+    if 'chi_term' in schemes or 'matched' in schemes:
+        out['chi_term'] = float(w @ np.array([chi(q, m) for q, m in zip(Qs, mus)]))
+        out['matched'] = float(w @ np.array([F('full', q, m) - F('mf_off', q, m) + chi(q, m) for q, m in zip(Qs, mus)]))
+    return out
 
 
 def _k_terms(solver, target_doping: float, M, Q: float, Delta_vec, Quad67, n_kspace: float, mu: float, g_t: float, g_J: float, vertex_cache: dict | None = None) -> dict:
@@ -1172,14 +1424,86 @@ def _full_relax(solver, target_doping: float, M, Q: float, Delta_vec, Quad67, n_
     return _memo('relax', key, build)
 
 
+def _jt_matching_decomposition(solver, target_doping: float, M, Q: float, Delta_vec, Quad67, mu: float, g_t: float, g_J: float, g_scale: float = 1.0, patterns: bool = True) -> dict:
+    """
+    Local-JT decomposition of the Q-curvature at ONE bulk state (M, Δ, Ξ, the same fixed-density μ(Q) for every term; the model's 5-point Q stencil for every term).
+    JT-off in the CLUSTER is the model's own switch (`include_JT = False`: only β·g_JT·Q·B1g is removed, the FS-projected TRW terms stay); JT-off in the BULK is a clone with g_JT_bare = 0 (the local one-body term β_k(Q)·g·Q·B1g
+    is the only place g_JT_bare enters the H stack: checked in the K_eff test).
+        K_BdG_JT = d²[F_band(on) − F_band(off)]            bulk response to the local JT field (itinerant, k-resolved, incl. the μ(Q) feedback),  F_band = ¼(Ω_cell + Ω_trace)
+        K_loc    = −d²[½ (g·Q)² χ_loc]                      the SITE-LOCAL bubble of it (χ_loc = `_local_B1g_chi` (test-local mirror of the inline bubble of `_dF_cluster`), β_k inside) that `_dF_cluster` removes
+        K_ex_JT  = d²[F_exact(on) − F_exact(off)]           JT response of the exact plaquette (Gauss-node average over β);  K_cl = d²[F_exact(on) − F_MF(off) + ½(g Q)² χ_loc] = the model's Delta_K_cluster
+    Optional: JT-site-pattern curvature of the exact plaquette, uniform (+,+,+,+) vs staggered (+,−,+,−): JT-off H of the model + site-embedded JT term (uniform reproduces solver._cluster_F: self-check).
+    """
+    M = np.atleast_1d(np.asarray(M, dtype=float))
+    Delta_vec, Quad67 = np.asarray(Delta_vec, dtype=complex), np.asarray(Quad67, dtype=complex)
+    h_Q, _ = qm._q_fd_step(Q)
+    w5 = np.array([-1.0, 16.0, -30.0, 16.0, -1.0]) / (12.0 * h_Q ** 2)
+    on = solver._clone_solver_at_T(solver.kT)
+    on.g_JT_bare = solver.g_JT_bare * g_scale
+    offb = solver._clone_solver_at_T(solver.kT)
+    offb.g_JT_bare = 0.0
+    mu_at = on._mu_cache(target_doping, M, Delta_vec, Quad67, mu, g_t, g_J)
+    Qs = [Q + i * h_Q for i in (-2, -1, 0, 1, 2)]
+    mus = [mu_at(q)[0] for q in Qs]
+    K = lambda vals: float(w5 @ np.asarray(vals))
+    band = lambda sv, q, m: _chk_free_energy_el(sv._get_vbdg(), sv.k_points, sv.k_weights, sv.kT, M, q, Delta_vec, Quad67, m, g_t, g_J)
+
+    def cF(q, m, sch, jt=True):
+        nodes, wts, trw = on._cluster_fs_quadrature(M, q, m, g_t, g_J, 1 if q == 0.0 else qm._CLUSTER_BETA_NODES)
+        if not jt:
+            return on._cluster_F(M, q, Quad67, m, g_t, g_J, 0.0, trw, sch, False)[0]
+        return sum(float(wt) * on._cluster_F(M, q, Quad67, m, g_t, g_J, float(b), trw, sch, True)[0] for b, wt in zip(nodes, wts))
+    chi_term = lambda q, m: 0.0 if q == 0.0 else 0.5 * (on.g_JT_bare * q) ** 2 * _local_B1g_chi(on, M, m, g_t, g_J)
+    out = dict(g_JT=float(on.g_JT_bare))
+    out['K_BdG_JT'] = K([band(on, q, m) - band(offb, q, m) for q, m in zip(Qs, mus)])
+    out['K_loc'] = -K([chi_term(q, m) for q, m in zip(Qs, mus)])
+    out['K_ex_JT'] = K([cF(q, m, qm._CLUSTER_EXACT) - cF(q, m, qm._CLUSTER_EXACT, False) for q, m in zip(Qs, mus)])
+    out['K_cl'] = K([cF(q, m, qm._CLUSTER_EXACT) - cF(q, m, qm._CLUSTER_MF, False) + chi_term(q, m) for q, m in zip(Qs, mus)])
+    # thermal-FS distribution of the bulk coupling β_k(Q): the cluster is averaged over its Gauss nodes
+    nodes_s, wts_s, _ = on._cluster_fs_quadrature(M, Q, mus[2], g_t, g_J, qm._CLUSTER_BETA_NODES)
+    out['beta_c'] = float(np.dot(wts_s, nodes_s))
+    out['beta2_ratio'] = float(np.dot(wts_s, nodes_s ** 2) / max(out['beta_c'] ** 2, 1e-300))
+    out['chi_loc'] = float(_local_B1g_chi(on, M, mus[2], g_t, g_J))
+    if not patterns:
+        return out
+
+    def pattern_F(q, m_cl, s, with_jt: bool, Mv):
+        inc_ex, Zv = qm._CLUSTER_EXACT
+        nodes, wts, trw = on._cluster_fs_quadrature(Mv, q, m_cl, g_t, g_J, 1 if q == 0.0 else qm._CLUSTER_BETA_NODES)
+        H0 = on._build_H_cluster(Mv, q, Zv, Quad67, m_cl, g_t, g_J, 0.0, trw, inc_ex, False)      # the model's JT-off plaquette
+        tot = 0.0
+        for b, wt in zip(nodes, wts):
+            H = H0
+            if with_jt:
+                X = (float(b) * on.g_JT_bare * q * on.p.B1g_op).astype(complex)
+                X = 0.5 * (X + X.conj().T)
+                for site in range(qm._CLUSTER_SIZE):
+                    H = H + float(s[site]) * on._embed1(X, site)
+            ev = np.linalg.eigvalsh(0.5 * (H + H.conj().T))
+            tot += float(wt) * (float(ev[0]) - on.kT * np.log(max(float(np.sum(np.exp(np.clip(-(ev - ev[0]) / on.kT, -700.0, 0.0)))), qm._MATH_EPS))) / qm._CLUSTER_SIZE
+        return tot
+
+    s_uni, s_stag = np.ones(qm._CLUSTER_SIZE), np.asarray(qm._SIGN_M, dtype=float)
+    q0, m0 = Qs[3], mus[3]
+    Jc = np.asarray(on.p.exchange_channels(q0, g_J)[0], dtype=float)[0::2]
+    nd0, wt0, trw0 = on._cluster_fs_quadrature(M, q0, m0, g_t, g_J, qm._CLUSTER_BETA_NODES)
+    rec = pattern_F(q0, m0, s_uni, True, M) + 0.5 * qm._CLUSTER_EXACT[1] * float(np.dot(Jc, M * M))
+    ref = sum(float(wt) * on._cluster_F(M, q0, Quad67, m0, g_t, g_J, float(b), trw0, qm._CLUSTER_EXACT, True)[0] for b, wt in zip(nd0, wt0))
+    out['recon_err'] = abs(rec - ref)
+    out['patterns'] = {(tag, nm): K([pattern_F(q, m, s, True, Mv) - pattern_F(q, m, s, False, Mv) for q, m in zip(Qs, mus)])
+                       for tag, Mv in (('state M', M), ('M = 0', np.zeros_like(M))) for nm, s in (('uniform', s_uni), ('staggered', s_stag))}
+    return out
+
+
 def test_lattice_stiffness_definitions(solver, target_doping: float, M_bdg: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, n_kspace: float, mu: float, g_t: float, g_J: float, vertex_cache: dict | None = None,
                                        label: str = "state", tol: float = 1e-5, n_delta: int | None = None, n_xi: int | None = None) -> None:
     """What the model's Q-stiffness numbers mean, re-derived here from the free-energy functions (nothing is read back from the model except the quantities under test).
-    The model's cluster dict no longer returns K_bulk / K_frozen / K_relaxed / K_schur_raw: it returns Delta_K_cluster, and `compute_full_relaxed_stiffness` returns the TOTAL curvature of F_tot = F_can + ΔF_cluster
+    The model's cluster dict returns Delta_K_cluster, and `compute_full_relaxed_stiffness` returns the TOTAL curvature of F_tot = F_can + ΔF_cluster
     (K_lattice/2·Q² is inside F_can; the cluster term is inside; μ refit at fixed density, vertex frozen) with the y = (M, Re/Im Δ, Re/Im Ξ) block relaxed by a Schur complement:
         K_frozen_full = H_QQ                      K_full_relaxed = H_QQ − H_Qy H_yy⁺ H_yQ     K_schur_{M,Delta,Xi} = the curvature after relaxing ONLY that block
-    [1] K_frozen_full = K_bulk + K_cluster, K_bulk = 5-point d²F_can/dQ² computed here   [2] Delta_K_cluster = K_full − K_MF of `solver._cluster_F` (per-site, NO extra 1/_CLUSTER_SIZE)
+    [1] K_frozen_full = K_bulk + K_cluster, K_bulk = 5-point d²F_can/dQ² computed here   [2] Delta_K_cluster = d²[F_exact(JT on) − F_MF(JT off) + ½(g_JT·Q)²·χ_loc] of `solver._cluster_F` / `_local_B1g_chi` (test-local mirror of the inline bubble of `_dF_cluster`) (per-site, NO extra 1/_CLUSTER_SIZE)
     [3] relaxing can only soften (H_yy ⪰ 0): K_full_relaxed ≤ K_frozen_full and ≤ every partial relaxation  [4] U(1): F_can(Δ·e^{iφ}) = F_can(Δ);  Δ = 0 → no Δ channel relaxed
+    [6] stability data of the relaxation: gradient split ∂F_tot = ∂F_bulk + ∂ΔF_cluster, joint-Hessian interlacing / Schur sign, coverage (partial or complete)
     [5] one-variable relaxation along |Δ| computed here (K_relaxed = K_frozen − H_QD²/H_DD) is never softer than the model's multi-variable Schur complement."""
     M = np.atleast_1d(np.asarray(M_bdg, dtype=float))
     Delta_vec = np.asarray(Delta_vec, dtype=complex)
@@ -1201,11 +1525,11 @@ def test_lattice_stiffness_definitions(solver, target_doping: float, M_bdg: np.n
     n_fail += (not ok1)
     _log(f"  [1] K_frozen_full = K_bulk + Delta_K_cluster: |diff| = {abs(K_fr - kt['K_frozen']):.1e} (allowed {slack:.1e})   {'✓ PASS' if ok1 else '❌ FAIL'}")
 
-    cl = _cluster_K_terms(solver, target_doping, M, Q, Delta_vec, Quad67, mu, g_t, g_J, ('full', 'mf'))
-    dK = cl['full'] - cl['mf']
-    ok2 = abs(dK - kt['K_cluster']) <= tol * max(1.0, abs(kt['K_cluster']))
+    cl = _cluster_K_terms(solver, target_doping, M, Q, Delta_vec, Quad67, mu, g_t, g_J)
+    ok2 = abs(cl['matched'] - kt['K_cluster']) <= tol * max(1.0, abs(kt['K_cluster']))
     n_fail += (not ok2)
-    _log(f"  [2] K_full − K_MF = {cl['full']:+.5f} − {cl['mf']:+.5f} = {dK:+.6e} vs Delta_K_cluster = {kt['K_cluster']:+.6e}   {'✓ PASS' if ok2 else '❌ FAIL (normalisation of the beyond-MF cluster correction)'}")
+    _log(f"  [2] Delta_K_cluster = d²[F_exact(on) − F_MF(off) + ½(g·Q)²χ_loc] = {cl['full']:+.5f} − {cl['mf_off']:+.5f} + {cl['chi_term']:+.5f} = {cl['matched']:+.6e} vs model {kt['K_cluster']:+.6e}   {'✓ PASS' if ok2 else '❌ FAIL (the beyond-MF cluster correction is not assembled as documented: per-site normalisation / JT-off reference / χ_loc term)'}")
+    _log(f"      split: exchange correlations (F_exact − F_MF, JT off) {cl['full_off'] - cl['mf_off']:+.5f}   +   JT part (F_exact(on) − F_exact(off) + χ-term) {cl['full'] - cl['full_off'] + cl['chi_term']:+.5f}")
 
     if rl['well_defined']:
         sl = 3.0 * kt['noise'] + 1e-6
@@ -1235,16 +1559,41 @@ def test_lattice_stiffness_definitions(solver, target_doping: float, M_bdg: np.n
                  + ('✓ PASS' if ok5 else '✗ the model relaxes LESS than one variable it contains: its finite-difference Δ-block Hessian is stiffer than the smooth F_can along the current direction (non-stationary iterate or FD noise) — read K_full_relaxed with care'))
         else:
             _log(f"  [5] ✗ no one-variable comparison: needs F_can convex along |Δ| (H_DD = {kt['H_DD']:+.2e}), a well-defined model state, and every active Δ channel in the model's relaxed set (active {sorted(active)}, relaxed {rl['delta_channels']}; raise n_delta)")
+    
+    # [6] stability data of the full relaxation: joint minimum, coverage, gradient split
+    g_tot, g_blk, g_cl = (np.asarray(rl[k], dtype=float) for k in ('grad_total', 'grad_bulk', 'grad_cluster'))
+    okg = float(np.max(np.abs(g_tot - (g_blk + g_cl)))) <= 1e-9 * max(1.0, float(np.max(np.abs(g_tot))))
+    n_fail += (not okg)
+    names_g = list(rl['grad_names'])
+    xi_idx = [i for i, n in enumerate(names_g) if n.startswith(('ReΞ', 'ImΞ'))]
+    _log(f"  [6] gradient split ∂F_tot = ∂F_bulk + ∂ΔF_cluster over {len(names_g)} coordinates: max|total − (bulk + cluster)| = {float(np.max(np.abs(g_tot - (g_blk + g_cl)))):.1e}   {'✓ PASS' if okg else '❌ FAIL'}")
+    top = np.argsort(-np.abs(g_tot))[:4]
+    _log("      largest components of the TOTAL gradient: " + ", ".join(f"{names_g[i]} {g_tot[i]:+.2e} (bulk {g_blk[i]:+.2e}, cluster {g_cl[i]:+.2e})" for i in top))
+    if xi_idx:
+        xr = float(np.max(np.abs(g_tot[xi_idx])))
+        _log(f"      Ξ components: max|∂F_tot/∂Ξ| = {xr:.2e}, of which bulk {float(np.max(np.abs(g_blk[xi_idx]))):.2e} (closed by the SCF: Ξ = ⟨Ô⟩) and cluster {float(np.max(np.abs(g_cl[xi_idx]))):.2e}   " + ('✓' if xr < 1e-6 else '✗ the SCF closes ∂F_bulk/∂Ξ only: the TOTAL functional is not stationary in Ξ (the SC state is a stationary point of the bulk closure, not of F_tot)'))
+    me, my = float(rl['min_eig_full']), float(rl['min_eig_yy'])
+    ok_i = me <= min(K_fr, my) + 3.0 * kt['noise'] + 1e-9
+    n_fail += (not ok_i)
+    _log(f"      joint (Q, y⊥) Hessian: λ_min = {me:+.3e} ≤ min(H_QQ = {K_fr:+.3e}, λ_min(H_yy) = {my:+.3e}) (Cauchy interlacing)   {'✓ PASS' if ok_i else '❌ FAIL'}")
+    if rl['well_defined'] and my > 0.0 and abs(K_rl) > 3.0 * kt['noise'] + 1e-6:
+        ok_s = (me > 0.0) == (K_rl > 0.0)
+        n_fail += (not ok_s)
+        _log(f"      sign of the joint minimum = sign of the Schur complement K_full_relaxed ({K_rl:+.3e}) when H_yy ≻ 0:   {'✓ PASS' if ok_s else '❌ FAIL'}")
+    _log(f"      coverage: {rl['coverage']}   → a positive joint block is a {'PARTIAL' if rl['partial'] else 'complete'} stability check" + ("  (Δ / Ξ components that carry weight but are not relaxed can still hide a soft direction)" if rl['partial'] else ''))
     _log(f"  {'✓ PASS' if n_fail == 0 else '❌ FAIL'} — lattice stiffness definitions ({label})")
     _log("=" * 78)
 
 
 def test_cluster_K_eff_diagnostics(solver, target_doping, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J,
                                     M_normal=None, mu_normal=None, run_Q_scan: bool = True, run_M2_scan: bool = True, run_full_relax: bool = True,
-                                    Q_scan_halfwidth: float = 0.03, n_Q_scan: int = 7, M_frac_scan: tuple[float, ...] = (0.5, 0.75, 1.0, 1.25, 1.5), vertex_cache: dict | None = None):
+                                    Q_scan_halfwidth: float = 0.03, n_Q_scan: int = 7, M_frac_scan: tuple[float, ...] = (0.5, 0.75, 1.0, 1.25, 1.5), vertex_cache: dict | None = None,
+                                    run_jt_matching: bool = True, run_jt_full_checks: bool = True):
     """Where the Q-stiffness of the JT mode comes from, and whether the condensate flips its sign (the model's JT label: K_N(0) > 0 and K_SC(0) < 0 ⇒ SC-triggered).
-    Terms: K_bulk (d²F_can/dQ², K_lattice included), K_cluster = Delta_K_cluster = K_full − K_MF (beyond-MF intra-plaquette exchange, per site), K_schur (relaxation of |Δ|) — all assembled by `_k_terms` / `_cluster_K_terms`.
-    [A] Q-dependence of the cluster terms   [B] M² scaling of K_cluster   [C] beyond-MF subtraction sum rule   [D] Δ-dependence at the state   [E] N → SC at Q = 0: frozen / |Δ|-relaxed / (optionally) the model's full relaxed curvature, and the label"""
+    Terms: K_bulk (d²F_can/dQ², K_lattice included), K_cluster = Delta_K_cluster (exchange correlations of the exact plaquette beyond the JT-free MF reference + the JT part: exact plaquette response minus the bulk site-local B1g bubble; per site),
+    K_schur (relaxation of |Δ|) — all assembled by `_k_terms` / `_cluster_K_terms`.
+    [A] Q-dependence of the cluster terms   [B] M² scaling of the exchange-correlation part   [C] split of K_cluster into exchange and JT parts   [D] Δ-dependence at the state   [E] N → SC at Q = 0: frozen / |Δ|-relaxed / (optionally) the model's full relaxed curvature, and the label
+    [F] local-JT decomposition: bulk BdG response, site-local bubble removed from it, exact plaquette response, g_JT = 0 limit, g² scaling, uniform vs staggered JT pattern"""
     vertex_cache = vertex_cache if vertex_cache is not None else _registered_cache(M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
     p = solver.p
     M = np.atleast_1d(np.asarray(M, dtype=float))
@@ -1259,17 +1608,15 @@ def test_cluster_K_eff_diagnostics(solver, target_doping, M, Q, Delta_vec, Quad6
 
     kt = _k_terms(solver, target_doping, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J, vertex_cache)
     cl = _cluster_K_terms(solver, target_doping, M, Q, Delta_vec, Quad67_vec, mu, g_t, g_J)
-    K_full, K_MF, K_bare = cl['full'], cl['mf'], cl['bare']
     chi_QQ_N = solver._chi_QQ_matrix_elements(M, Q, zero_D, zero_F, mu, g_t, g_J)
     K_el_N = solver.g_JT_bare ** 2 * chi_QQ_N
     _log(f"  state: Q = {Q:+.5f}  M = {np.array2string(M, precision=4)}   V_irr_QQ = {kt['V_irr_QQ']:+.5f}  V_JT_corr = {kt['V_JT_corr']:+.5f}")
     _log(f"      K_bulk      = {kt['K_bulk']:+.5f}   (incl. K_lattice = {p.K_lattice:+.3f})")
-    _log(f"      K_cluster   = {kt['K_cluster']:+.5f}   (= K_full − K_full_MF, per site)    |K_cluster|/|K_el^N| = {abs(kt['K_cluster']) / max(abs(K_el_N), 1e-12):.3f}")
+    _log(f"      K_cluster   = {kt['K_cluster']:+.5f}   (per site)    |K_cluster|/|K_el^N| = {abs(kt['K_cluster']) / max(abs(K_el_N), 1e-12):.3f}")
     _log(f"      K_frozen    = {kt['K_frozen']:+.5f}   K_schur_raw = {kt['K_schur_raw']:+.5f}   K_relaxed = {kt['K_relaxed']:+.5f}   (H_DD = {kt['H_DD']:+.3e})")
-    _log(f"      K_full = {K_full:+.5f}   K_full_MF = {K_MF:+.5f}   K_bare = {K_bare:+.5f}")
-    ok = abs((K_full - K_MF) - kt['K_cluster']) <= 1e-6 * max(1.0, abs(kt['K_cluster']))
+    ok = abs(cl['matched'] - kt['K_cluster']) <= 1e-6 * max(1.0, abs(kt['K_cluster']))
     n_fail += (not ok)
-    _log(f"      K_full − K_full_MF = {K_full - K_MF:+.6e} vs Delta_K_cluster = {kt['K_cluster']:+.6e}   {'✓ PASS' if ok else '❌ FAIL'}")
+    _log(f"      Delta_K_cluster = K_exact(on) − K_MF(off) + χ-term = {cl['full']:+.5f} − {cl['mf_off']:+.5f} + {cl['chi_term']:+.5f} = {cl['matched']:+.6e} vs model {kt['K_cluster']:+.6e}   {'✓ PASS' if ok else '❌ FAIL'}")
     _log("")
 
     def _spread(arr):
@@ -1279,7 +1626,7 @@ def test_cluster_K_eff_diagnostics(solver, target_doping, M, Q, Delta_vec, Quad6
 
     if run_Q_scan:
         _log("  [A] Q-dependence of the cluster terms (per site)")
-        _log(f"      {'Q':>9s}  {'K_full':>10s}  {'K_full_MF':>10s}  {'K_bare':>10s}  {'K_f−K_MF':>10s}  {'K_f−K_b':>10s}  {'K_MF−K_b':>10s}")
+        _log(f"      {'Q':>9s}  {'K_exact':>10s}  {'K_exact_off':>11s}  {'K_MF_off':>10s}  {'χ-term':>10s}  {'ΔK_cluster':>10s}")
         rows = []
         for qv in np.linspace(-Q_scan_halfwidth, Q_scan_halfwidth, n_Q_scan):
             try:
@@ -1287,40 +1634,39 @@ def test_cluster_K_eff_diagnostics(solver, target_doping, M, Q, Delta_vec, Quad6
             except Exception as err:
                 _log(f"      {qv:>+9.4f}   -- raised {type(err).__name__}: {err}")
                 continue
-            rows.append((qv, c['full'], c['mf'], c['bare']))
-            _log(f"      {qv:>+9.4f}  {c['full']:>+10.4f}  {c['mf']:>+10.4f}  {c['bare']:>+10.4f}  {c['full'] - c['mf']:>+10.4f}  {c['full'] - c['bare']:>+10.4f}  {c['mf'] - c['bare']:>+10.4f}")
+            rows.append((qv, c['full'], c['full_off'], c['mf_off'], c['chi_term'], c['matched']))
+            _log(f"      {qv:>+9.4f}  {c['full']:>+10.4f}  {c['full_off']:>+11.4f}  {c['mf_off']:>+10.4f}  {c['chi_term']:>+10.4f}  {c['matched']:>+10.4f}")
         if rows:
             R = np.array(rows)
-            sp_mf = _spread(R[:, 2])
-            _log(f"      relative spread over Q∈[±{Q_scan_halfwidth:.3f}]: K_full {_spread(R[:, 1]) * 100:.1f}%   K_full_MF {sp_mf * 100:.1f}%   K_bare {_spread(R[:, 3]) * 100:.1f}%   K_cluster {_spread(R[:, 1] - R[:, 2]) * 100:.1f}%")
-            if sp_mf > 0.20:
-                _log("      ✗ K_full_MF varies strongly with Q: the all-MF reference is itself anharmonic (level crossing in the MF cluster) and contaminates K_full − K_full_MF")
+            _log(f"      relative spread over Q∈[±{Q_scan_halfwidth:.3f}]: K_exact {_spread(R[:, 1]) * 100:.1f}%   K_MF_off {_spread(R[:, 3]) * 100:.1f}%   ΔK_cluster {_spread(R[:, 5]) * 100:.1f}%")
+            if _spread(R[:, 3]) > 0.20:
+                _log("      ✗ K_MF_off varies strongly with Q: the JT-free MF reference is anharmonic (level crossing in the MF cluster) and contaminates ΔK_cluster")
         _log("")
 
     if run_M2_scan:
-        _log("  [B] M² scaling of K_cluster = K_full − K_MF (cluster only; ∝ M² for a pure beyond-MF exchange)")
-        _log(f"      {'frac':>6s}  {'M_Γ6':>8s}  {'K_cluster':>10s}  {'K_cluster/M²':>13s}")
+        _log("  [B] M² scaling of the exchange-correlation part K_exact(off) − K_MF(off) (cluster only; ∝ M² for a pure beyond-MF exchange)")
+        _log(f"      {'frac':>6s}  {'M_Γ6':>8s}  {'K_exch':>10s}  {'K_exch/M²':>11s}")
         ratios = []
         for frac in M_frac_scan:
-            c = _cluster_K_terms(solver, target_doping, M * frac, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, ('full', 'mf'))
-            k_cl, M2 = c['full'] - c['mf'], (frac * float(M[0])) ** 2
-            if abs(k_cl) > 1e-8 and M2 > 1e-20:
-                ratios.append(k_cl / M2)
-            _log(f"      {frac:>6.2f}  {frac * float(M[0]):>+8.4f}  {k_cl:>+10.4f}  {k_cl / max(M2, 1e-20):>+13.4f}")
+            c = _cluster_K_terms(solver, target_doping, M * frac, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, ('full_off', 'mf_off'))
+            k_ex, M2 = c['full_off'] - c['mf_off'], (frac * float(M[0])) ** 2
+            if abs(k_ex) > 1e-8 and M2 > 1e-20:
+                ratios.append(k_ex / M2)
+            _log(f"      {frac:>6.2f}  {frac * float(M[0]):>+8.4f}  {k_ex:>+10.4f}  {k_ex / max(M2, 1e-20):>+11.4f}")
         if len(ratios) >= 2:
             sp = _spread(ratios)
-            _log(f"      {'✓' if sp < 0.10 else ('⚠' if sp < 0.30 else '✗')} K_cluster/M² spread {sp * 100:.1f}%" + ("   (Z_eff vs Z weiss-field mismatch in K_full_MF is the usual cause of a large spread)" if sp >= 0.30 else ''))
+            _log(f"      {'✓' if sp < 0.10 else ('⚠' if sp < 0.30 else '✗')} K_exch/M² spread {sp * 100:.1f}%" + ("   (Z_eff vs Z Weiss-field mismatch in the MF reference is the usual cause of a large spread)" if sp >= 0.30 else ''))
         else:
-            _log("      (no reliable M² ratios — K_cluster too small at these M)")
+            _log("      (no reliable M² ratios — the exchange-correlation part is too small at these M)")
         _log("")
 
-    _log("  [C] beyond-MF subtraction sum rule: (K_f − K_b) = (K_f − K_MF) + (K_MF − K_b)")
-    d1, d2, d3 = K_full - K_bare, K_full - K_MF, K_MF - K_bare
-    ok = abs(d2 + d3 - d1) < 1e-9 * max(1.0, abs(d1))
+    _log("  [C] split of K_cluster: ΔK = (K_exact(off) − K_MF(off)) [exchange correlations] + (K_exact(on) − K_exact(off) + χ-term) [JT part]")
+    d_ex, d_jt = cl['full_off'] - cl['mf_off'], cl['full'] - cl['full_off'] + cl['chi_term']
+    ok = abs(d_ex + d_jt - cl['matched']) < 1e-9 * max(1.0, abs(cl['matched']))
     n_fail += (not ok)
-    _log(f"      {d2:+.5f} + {d3:+.5f} = {d2 + d3:+.5f} vs {d1:+.5f}   {'✓ PASS' if ok else '❌ FAIL'}")
-    if abs(d3) > 0.5 * max(abs(d1), 1e-12):
-        _log("      ✗ the intra-MF part is a large fraction of the total intra-plaquette response: K_cluster (beyond-MF) is small and sensitive to the Z_eff vs Z reference choice")
+    _log(f"      {d_ex:+.5f} + {d_jt:+.5f} = {d_ex + d_jt:+.5f} vs {cl['matched']:+.5f}   {'✓ PASS' if ok else '❌ FAIL'}")
+    if abs(d_jt) > abs(d_ex):
+        _log("      ✓ the JT part dominates the cluster correction: the local-multiplet quenching of the JT response, not the exchange, sets K_cluster")
     _log("")
 
     kt0 = _k_terms(solver, target_doping, M, Q, zero_D, zero_F, n_kspace, mu, g_t, g_J, None)
@@ -1348,6 +1694,53 @@ def test_cluster_K_eff_diagnostics(solver, target_doping, M, Q, Delta_vec, Quad6
     soft = (K_N - K_S) / max(abs(K_N), qm._MATH_EPS)
     label = 'INDETERMINATE' if not (np.isfinite(K_N) and np.isfinite(K_S)) else ('N-UNSTABLE' if K_N <= 0.0 else ('SC-TRIGGERED' if K_S < 0.0 else ('SOFTENED' if soft >= qm._JT_SOFT_THR else 'BLOCKED')))
     _log(f"      label ({how}): {label}   K_N = {K_N:+.4f} → K_SC = {K_S:+.4f} eV/Å²  (softening {soft:+.2f}; threshold {qm._JT_SOFT_THR:.2f})")
+    if run_jt_matching:
+        _log("")
+        _log("  [F] local-JT decomposition of the cluster correction (at Q = 0 with the state's M, Δ, Ξ, like [E]; nothing of the model is modified: cluster JT-off = the model's include_JT = False, bulk JT-off = a clone with g_JT_bare = 0, same μ(Q))")
+        d = _jt_matching_decomposition(solver, target_doping, M, 0.0, Delta_vec, Quad67_vec, mu_S0, g_t, g_J, 1.0, patterns=True)
+        g = d['g_JT']
+        _log(f"      g_JT = {g:.4f}   ⟨β⟩ = {d['beta_c']:.4f}   χ_loc (β_k inside) = {d['chi_loc']:.4f} 1/eV   ⟨β²⟩/⟨β⟩² over the thermal FS (Gauss nodes) = {d['beta2_ratio']:.3f}   ({'✓ β_k is nearly uniform on the thermal FS: one node would do' if d['beta2_ratio'] < 1.1 else '✗ β_k varies over the FS: the cluster JT response carries ⟨β²⟩ (Gauss nodes)'})")
+        _log(f"      K_BdG_JT = {d['K_BdG_JT']:+.5f} (bulk response to the local JT field)   K_loc = {d['K_loc']:+.5f} (its site-local bubble, replaced by the exact plaquette response)   K_exact_JT = {d['K_ex_JT']:+.5f}")
+        frac = d['K_loc'] / d['K_BdG_JT'] if abs(d['K_BdG_JT']) > 1e-12 else float('nan')
+        _log(f"      site-local fraction of the bulk JT response K_loc / K_BdG_JT = {frac:.3f}   " + ('✓ the removed bubble stays inside what the bulk contains' if 0.0 <= frac <= 1.0 else '✗ outside [0, 1]: the removed local bubble exceeds (or opposes) the whole bulk response — double counting overshoots'))
+        _log(f"      exact plaquette response / removed local bubble: K_exact_JT / K_loc = {d['K_ex_JT'] / d['K_loc'] if abs(d['K_loc']) > 1e-12 else float('nan'):.3f}   (the multiplet-quenched local response that replaces the bulk bubble)")
+        ok = abs(d['K_cl'] - kS['K_cluster']) <= 1e-6 * max(1.0, abs(kS['K_cluster']))
+        n_fail += (not ok)
+        _log(f"      K_cluster = d²[F_exact(on) − F_MF(off) + ½(gQ)²χ_loc] = {d['K_cl']:+.5f} vs Delta_K_cluster {kS['K_cluster']:+.5f}   {'✓ PASS' if ok else '❌ FAIL'}")
+        dF0, dFe = solver._dF_cluster(M, 0.0, Delta_vec, Quad67_vec, mu_S0, g_t, g_J)[0], solver._dF_cluster(M, 1e-6, Delta_vec, Quad67_vec, mu_S0, g_t, g_J)[0]
+        ok = abs(dFe - dF0) < 1e-7 * max(1.0, abs(dF0))
+        n_fail += (not ok)
+        _log(f"      continuity of ΔF_cluster at Q = 0 (the Q = 0 branch has no JT term): |ΔF(1e-6) − ΔF(0)| = {abs(dFe - dF0):.1e}   {'✓ PASS' if ok else '❌ FAIL (the two branches disagree: the stencil centre point is inconsistent)'}")
+        ok = d['recon_err'] < 1e-9
+        n_fail += (not ok)
+        _log(f"      plaquette = model JT-off H + site-embedded JT term (uniform) vs solver._cluster_F: {d['recon_err']:.1e}   {'✓ PASS' if ok else '❌ FAIL (include_JT removes more or less than β·g·Q·B1g)'}")
+        pat = d['patterns']
+        for tag in ('state M', 'M = 0'):
+            _log(f"      JT pattern, {tag:<7s} exact plaquette response  uniform (+,+,+,+): {pat[(tag, 'uniform')]:+.6f}   staggered (+,−,+,−): {pat[(tag, 'staggered')]:+.6f}")
+        dpat = max(abs(pat[(t, 'uniform')] - pat[(t, 'staggered')]) for t in ('state M', 'M = 0'))
+        _log(f"      uniform vs staggered exact response: max|ΔK| = {dpat:.2e}   " + ("→ pattern-independent: the plaquette couples sites only through channel-diagonal spin exchange (and J_B1g·Quad67), so the JT quenching is a LOCAL multiplet / projected-B1g effect, not a spatial-correlation effect" if dpat < 1e-5 * max(abs(d['K_ex_JT']), 1e-12) else "→ the quenching depends on the spatial pattern of the JT field (inter-site correlations matter)"))
+        if run_jt_full_checks:
+            d0 = _jt_matching_decomposition(solver, target_doping, M, 0.0, Delta_vec, Quad67_vec, mu_S0, g_t, g_J, 0.0, patterns=False)
+            ok = max(abs(d0['K_BdG_JT']), abs(d0['K_ex_JT']), abs(d0['K_loc'])) < 1e-7      # ≤ eigenvalue noise / h_Q²
+            n_fail += (not ok)
+            _log(f"      g_JT = 0: every JT response vanishes: {d0['K_BdG_JT']:+.1e} (bulk) / {d0['K_ex_JT']:+.1e} (exact plaquette) / {d0['K_loc']:+.1e} (local bubble)   {'✓ PASS' if ok else '❌ FAIL (the JT switch leaks into something that does not scale with g_JT)'}")
+            d2 = _jt_matching_decomposition(solver, target_doping, M, 0.0, Delta_vec, Quad67_vec, mu_S0, g_t, g_J, 2.0, patterns=False)
+            r = lambda k: d2[k] / d[k] if abs(d[k]) > 1e-12 else float('nan')
+            ok = all(abs(r(k) - 4.0) < 1e-3 for k in ('K_ex_JT', 'K_loc'))
+            n_fail += (not ok)
+            _log(f"      g → 2g (4 expected for a response ∝ g²): exact plaquette ×{r('K_ex_JT'):.4f}, local bubble ×{r('K_loc'):.4f}   {'✓ PASS' if ok else '❌ FAIL'};   bulk BdG ×{r('K_BdG_JT'):.3f} " + ("(quadratic)" if abs(r('K_BdG_JT') - 4.0) < 0.05 else "✗ not ∝ g²: μ(Q) feedback / β_k(Q) in the itinerant response — the local bubble is the quadratic, site-local part of it only"))
+        kp = solver.k_points[:16]
+        gg = solver.g_JT_bare
+        Hs = []
+        for fac in (1.0, 2.0, 0.0):
+            c = solver._clone_solver_at_T(solver.kT)
+            c.g_JT_bare = gg * fac
+            Hs.append(c._get_vbdg()._build_H_stack(kp, M, Q if abs(Q) > 1e-6 else 0.02, Delta_vec, Quad67_vec, mu, g_t, g_J, out=None).copy())
+        lin = float(np.max(np.abs((Hs[1] - Hs[2]) - 2.0 * (Hs[0] - Hs[2]))))
+        nz = float(np.max(np.abs(Hs[0] - Hs[2])))
+        ok = lin < 1e-12 and nz > 1e-8
+        n_fail += (not ok)
+        _log(f"      bulk JT switch acts only on the local one-body term: H(g) − H(0) linear in g (residual {lin:.1e}) and non-zero ({nz:.2e}) at Q ≠ 0   {'✓ PASS' if ok else '❌ FAIL'}")
     _log("=" * 95)
     _log(f"  {'✓ PASS' if n_fail == 0 else '❌ FAIL'} — cluster K_eff diagnostics   (K_frozen = K_bulk + K_cluster = {kt['K_frozen']:+.4f};  K_lattice = {p.K_lattice:+.4f} sits inside K_bulk)")
     _log("=" * 95)
@@ -1777,25 +2170,28 @@ def _fs_sector_label(t: int, mx: int, my: int) -> str:
 
 def test_fs_sample_group_structure(solver, M: np.ndarray, Q: float, n_kspace: float, mu: float, g_t: float, g_J: float, tol: float = 1e-9) -> dict:
     """
-    The FS sample is the integration measure of EVERY pairing kernel, so the sector decomposition G = {E, T_Q} x D2h is valid only if the SAMPLE itself carries the group exactly.  Checked
+    The FS sample (band-resolved: every state is a grid point AND a positive Kramers doublet) is the integration measure of EVERY pairing kernel, so the sector decomposition G = {E, T_Q} x D2h is valid only if the SAMPLE itself carries the group exactly.  Checked
     independently of the model's own report (cache flags fs_closed_*, fs_tq_ok, odd_channels_ok), on the sample that solver._get_fs_points returns:
-      (1) sample points are distinct grid points with finite positive weights and lie in |kx|+|ky| <= pi, the fundamental domain of T_Q: k -> k+(pi,pi);
+      (1) sample states are distinct (grid point, doublet) pairs with finite positive weights and a valid doublet index and lie in |kx|+|ky| <= pi, the fundamental domain of T_Q: k -> k+(pi,pi);
       (2) closed under kx -> -kx, ky -> -ky, k -> -k (exact images, qm._g_apply), with equal weight on every image;
       (3) T_Q: no interior point has its image in the sample (the sector kernel adds the T_Q images itself); every boundary point |kx|+|ky| = pi has its image in the sample, with equal weight;
       (4) first moments vanish: sum_k w_k phi_i(k) = 0 for every basis harmonic that is odd under kx -> -kx or ky -> -ky;
-      (5) the FS-weighted Gram matrix S_ij = sum_k w_k phi_i phi_j has no element between harmonics of different mirror character (mx, my) -- the metric of the sector condensation energy.
+      (5) the FS-weighted Gram matrix S_ij = sum_k w_k phi_i phi_j has no element between harmonics of different mirror character (mx, my) -- the metric of the sector condensation energy;
+      (6) the model's own `_check_fs_closure` (T_Q pairing, k -> -k, kx -> -kx, ky -> -ky, diagonal mirror, weight symmetry) agrees with the independent checks above.
     """
-    fs_pts, _, _, w = solver._get_fs_points(M, Q, mu, g_t, g_J)
+    fs_pts, _, _, fs_band, w = solver._get_fs_points(M, Q, mu, g_t, g_J)
     if len(w) == 0:
         _log("    [✗] the FS sample is empty")
         return {'verdict': 'FAIL'}
     kx, ky = np.asarray(fs_pts, dtype=float).T
     w = np.asarray(w, dtype=float)
+    band = np.asarray(fs_band, dtype=int)
     NK = qm._NK
     h = 2.0 * np.pi / NK
 
     def grid_index(px, py):
-        return ((np.round((px + np.pi) / h).astype(int) % NK) * NK + (np.round((py + np.pi) / h).astype(int) % NK)).tolist()
+        """State key (grid point, Kramers doublet): a symmetry image keeps the doublet index."""
+        return ((((np.round((px + np.pi) / h).astype(int) % NK) * NK + (np.round((py + np.pi) / h).astype(int) % NK)) * qm._N_ORB) + band).tolist()
 
     code = grid_index(kx, ky)
     wmap = dict(zip(code, w.tolist()))
@@ -1811,7 +2207,7 @@ def test_fs_sample_group_structure(solver, M: np.ndarray, Q: float, n_kspace: fl
     r = np.abs(kx) + np.abs(ky)
     bdy, inn = np.abs(r - np.pi) < 1e-9, r < np.pi - 1e-9
     grid_err = float(max(np.max(np.abs(kx - (np.round((kx + np.pi) / h) * h - np.pi))), np.max(np.abs(ky - (np.round((ky + np.pi) / h) * h - np.pi)))))
-    checks = [("(1) distinct grid points, finite positive weights", grid_err < 1e-9 and len(wmap) == len(code) and bool(np.all(np.isfinite(w)) and np.all(w > 0.0)), f"N_fs = {len(code)}   max grid offset {grid_err:.1e}"),
+    checks = [("(1) distinct (grid point, doublet) states, finite positive weights, valid doublet index", grid_err < 1e-9 and len(wmap) == len(code) and bool(np.all(np.isfinite(w)) and np.all(w > 0.0)) and bool(np.all((band >= 0) & (band < qm._N_ORB))), f"N_fs = {len(code)}   doublets used {sorted(set(band.tolist()))}   max grid offset {grid_err:.1e}"),
               ("(1) inside the T_Q fundamental domain |kx|+|ky| <= pi", float(r.max()) <= np.pi + tol, f"max(|kx|+|ky|) - pi = {float(r.max()) - np.pi:+.1e}")]
     for label, op in (("kx -> -kx", (1, -1, 1)), ("ky -> -ky", (1, 1, -1)), ("k -> -k", (1, -1, -1))):
         have, dw = image(op)
@@ -1820,7 +2216,7 @@ def test_fs_sample_group_structure(solver, M: np.ndarray, Q: float, n_kspace: fl
     checks.append(("(3) T_Q: no interior point has its image in the sample", not bool(have[inn].any()), f"{int(have[inn].sum())} of {int(inn.sum())} interior images present"))
     checks.append(("(3) T_Q: every boundary point has its image in the sample, equal weight", bool(have[bdy].all()) and (not bdy.any() or float(dw[bdy].max()) <= tol), f"{int(bdy.sum())} boundary points, {int((~have[bdy]).sum())} images missing"))
     Phi = qm._pairing_basis_matrix(kx, ky)
-    chars = np.array([qm._IRREP_CHAR[nm] for nm in qm._IRREP_NAMES])
+    chars = np.array([_IRREP_CHAR[nm] for nm in qm._IRREP_NAMES])
     odd = ~((chars[:, 1] == 1) & (chars[:, 2] == 1))
     mom = np.abs(Phi.T @ w) / w_sum
     i_worst = int(np.argmax(np.where(odd, mom, -1.0)))
@@ -1830,7 +2226,18 @@ def test_fs_sample_group_structure(solver, M: np.ndarray, Q: float, n_kspace: fl
     rel = np.abs(S) / np.outer(d, d)
     cls = chars[:, 1] * 10 + chars[:, 2]
     off = cls[:, None] != cls[None, :]
-    checks.append(("(5) FS-weighted Gram matrix is block-diagonal in the mirror character (mx, my)", float(rel[off].max()) <= tol, f"worst off-block |S_ij| / sqrt(S_ii S_jj) = {float(rel[off].max()):.1e}"))
+    
+    ii, jj = np.unravel_index(int(np.argmax(np.where(off, rel, -1.0))), rel.shape)
+    Pmx, Pmy = qm._pairing_basis_matrix(-kx, ky), qm._pairing_basis_matrix(kx, -ky)
+    par = lambda Pm: np.where(np.abs(Pm - Phi).max(axis=0) < 1e-9, 1, np.where(np.abs(Pm + Phi).max(axis=0) < 1e-9, -1, 0))
+    px, py = par(Pmx), par(Pmy)
+    wrong = [f"{qm._IRREP_NAMES[a]} (declared {int(chars[a, 1])}/{int(chars[a, 2])}, on the sample {int(px[a])}/{int(py[a])})" for a in range(len(chars)) if (px[a], py[a]) != (chars[a, 1], chars[a, 2])]
+    checks.append(("(5) FS-weighted Gram matrix is block-diagonal in the mirror character (mx, my)", float(rel[off].max()) <= tol,
+                   f"worst off-block |S_ij| / sqrt(S_ii S_jj) = {float(rel[off].max()):.1e} ({qm._IRREP_NAMES[ii]} × {qm._IRREP_NAMES[jj]})" + (f";  harmonics whose declared mirror parity is NOT their parity on this sample (aliasing on the _NK grid, or a half-integer harmonic at |k| = π): {', '.join(wrong)}" if wrong else '')))
+    clo = qm._check_fs_closure(fs_pts, w, band)                    # (tq_ok, perm_sw, closed_sw, closed_inv, closed_mx, closed_my, weight_asym, fs_boundary_frac)
+    mine = dict(tq=bool(not bdy.any() or (have[bdy].all())) and not bool(have[inn].any()), inv=bool(image((1, -1, -1))[0].all()), mx=bool(image((1, -1, 1))[0].all()), my=bool(image((1, 1, -1))[0].all()))
+    ok6 = bool(clo[0]) == mine['tq'] and bool(clo[3]) == mine['inv'] and bool(clo[4]) == mine['mx'] and bool(clo[5]) == mine['my'] and (bool(clo[6] <= 1e-9) if (mine['tq'] and mine['inv']) else not np.isfinite(clo[6]))
+    checks.append(("(6) model's _check_fs_closure agrees with the independent checks", ok6, f"model: T_Q {bool(clo[0])}, inv {bool(clo[3])}, mx {bool(clo[4])}, my {bool(clo[5])}, diag-mirror {bool(clo[2])}, weight asymmetry {clo[6]:.1e}, boundary weight fraction {clo[7]:.3f};  independent: {mine}"))
     for label, ok, detail in checks:
         _log(f"    [{'✓' if ok else '✗'}] {label}   {detail}")
     n_fail = sum(not ok for _, ok, _ in checks)
@@ -1842,10 +2249,11 @@ def _fs_thermal_sampling_vs_kT(solver, M, Q: float, mu: float, g_t: float, g_J: 
     """
     What the thermal Fermi-surface sample of `_get_fs_points` does when kT changes (the λ_lin(T) = 1 Tc search runs over a whole kT range, and the sample is rebuilt at every T):
       shell      : grid points with f(1−f) > _FS_THERMAL_THRESHOLD, i.e. |E| < x*·kT with x* = 2·arccosh(1/(2·sqrt(thr))) ≈ 6 kT  (energy width ∝ kT, scale-free)
-      cap        : thermal_fs_nat_size = max(kT/t0·_NK², _N_IRREP + 16) whole symmetry orbits of the shell are kept (weights re-normalised to the full shell weight, the GEOMETRY is not)
+      cap        : thermal_fs_nat_size = _FS_NAT_MAX (a constant: pair tables ∝ N_fs²); the shell is taken COMPLETELY below it, above it whole symmetry orbits are kept (weights re-normalised to the full shell weight, the GEOMETRY is not)
       resolution : the shell's width in k, x*·kT/|v_F|, against the grid step 2π/_NK — below one step the 'shell' is a few accidental grid points (aliasing: λ_lin(T) jumps with T instead of varying smoothly)
-      basis      : rank / condition of the harmonic Gram matrix on the sample (too few / collinear points cannot separate s, d, g, … ) and the closure flags the odd-parity / T_Q projections of the kernel assume
-    Constants that scale with kT automatically: x* (threshold on f(1−f), kT-free), the Gaussian orbital window _FS_SAMPLING·kT, n_target ∝ kT.  Constants that do NOT scale: the grid step (_NK), _DQ_FS_VERTEX, _FS_CACHE_TOL, the floor _N_IRREP + 16.
+      bands      : every positive Kramers doublet whose thermal weight passes the threshold contributes states (grid point, doublet); the number of doublets in the sample is printed
+      basis      : rank / condition of the harmonic Gram matrix on the sample (too few / collinear points cannot separate s, d, g, … ) and the closure flags (k → −k, kx → −kx, ky → −ky, T_Q pairing) the odd-parity / T_Q projections of the kernel assume
+    Constants that scale with kT automatically: x* (threshold on f(1−f), kT-free) and the Gaussian orbital window _FS_SAMPLING·kT.  Constants that do NOT scale: the grid step (_NK), the cap _FS_NAT_MAX (the shell grows ∝ kT until it reaches it), _DQ_FS_VERTEX, _FS_CACHE_TOL.
     Flags (✗) are interpretation warnings; only an EMPTY sample counts as FAIL.
     """
     M = np.asarray(M, dtype=float)
@@ -1856,14 +2264,14 @@ def _fs_thermal_sampling_vs_kT(solver, M, Q: float, mu: float, g_t: float, g_J: 
     _log("")
     _log("  [6] thermal FS sample vs kT (the sample is rebuilt at every temperature of the Tc scan)")
     _log(f"      shell: f(1−f) > {thr} ⇒ |E| < {x_star:.2f}·kT (kT-free);   orbital window σ = _FS_SAMPLING·kT = {qm._FS_SAMPLING}·kT vs thermal-kernel std π/√3·kT = 1.81·kT (ratio {qm._FS_SAMPLING / (np.pi / np.sqrt(3.0)):.2f});   a window of {qm._FS_SAMPLING}·kT drops {100 * lost_window:.1f}% of the f(1−f) weight")
-    _log(f"      grid step 2π/_NK = {dk:.4f};   n_target = max(kT/t0·_NK², _N_IRREP + 16 = {qm._N_IRREP + 16});   t0 = {solver.p.t0:.4f} eV")
+    _log(f"      grid step 2π/_NK = {dk:.4f} (_NK = {qm._NK});   cap n_target = _FS_NAT_MAX = {qm._FS_NAT_MAX} (constant);   t0 = {solver.p.t0:.4f} eV")
     _log(f"      {'kT/kT0':>7s} {'kT[meV]':>8s} {'T[K]':>7s} {'n_target':>8s} {'N_shell':>8s} {'N_fs':>6s} {'⟨|v_F|⟩':>8s} {'shell[meV]':>10s} {'shell/dk':>9s} {'rank/n':>7s} {'cond(S)':>9s} {'closed':>7s}  notes")
     rows, fails = [], 0
     for f in kT_factors:
         T = f * solver.kT
         try:
             sv = solver._clone_solver_at_T(T)
-            pts, vF, _, w = sv._get_fs_points(M, Q, mu, g_t, g_J, store_cache=False)
+            pts, vF, _, bnd, w = sv._get_fs_points(M, Q, mu, g_t, g_J, store_cache=False)
             su = solver._clone_solver_at_T(T)
             su.thermal_fs_nat_size = 10 ** 9
             n_shell = len(su._get_fs_points(M, Q, mu, g_t, g_J, store_cache=False)[0])
@@ -1884,31 +2292,39 @@ def _fs_thermal_sampling_vs_kT(solver, M, Q: float, mu: float, g_t: float, g_J: 
         ev = np.linalg.eigvalsh((sw[:, None] * Phi).T @ (sw[:, None] * Phi))
         rank = int(np.sum(ev > 1e-10 * max(float(ev[-1]), 1e-300)))
         cond = float(ev[-1] / ev[0]) if rank == qm._N_IRREP else float('inf')
-        clo = qm._check_fs_closure(pts, w)
+        clo = qm._check_fs_closure(pts, w, bnd)
+        n_bands = len(set(np.asarray(bnd, dtype=int).tolist()))
         notes = []
         if ratio < 1.0:
             notes.append(f"✗ shell thinner than a grid step ({ratio:.2f}): aliased sample")
         if n_fs < n_shell:
-            notes.append(f"✗ capped: {n_fs}/{n_shell} shell points (n_target {'floor' if n_tgt == qm._N_IRREP + 16 else '∝ kT'})")
-        if n_tgt == qm._N_IRREP + 16 and n_shell > n_tgt:
-            notes.append("✗ floor binds")
+            notes.append(f"✗ capped: {n_fs}/{n_shell} shell points (_FS_NAT_MAX = {n_tgt}): raise it (memory ∝ N_fs²) or lower kT")
         if rank < qm._N_IRREP:
             notes.append(f"✗ rank {rank}/{qm._N_IRREP}: harmonics not separable on this sample")
-        if not (clo[0] and clo[1] and clo[2] and clo[3]):
+        if not (clo[0] and clo[3] and clo[4] and clo[5]):
             notes.append("✗ sample not closed / not T_Q-consistent")
         if n_fs < qm._VERTEX_DIAG_MIN_FS:
             notes.append(f"✗ N_fs < {qm._VERTEX_DIAG_MIN_FS}: vertex diagnostics unreliable")
         if rows and n_shell == rows[-1][1] and f > rows[-1][0]:
-            notes.append("✗ shell saturated: it already covers the whole fundamental domain (kT too large for this band: the sample is no longer a Fermi surface)")
+            notes.append("✗ shell saturated: it already covers the whole fundamental domain at this _NK — the sample is the whole zone, not a Fermi surface (raise _NK, or kT is too large for the band)")
         rows.append((f, n_shell, n_tgt, ratio))
-        _log(f"      {f:>7.2f} {1e3 * T:>8.3f} {T / kB:>7.1f} {n_tgt:>8d} {n_shell:>8d} {n_fs:>6d} {v:>8.3f} {1e3 * shell_E:>10.1f} {ratio:>9.2f} {rank:>3d}/{qm._N_IRREP:<3d} {cond:>9.1e} {'✓' if all(clo[:4]) else '✗':>7s}  " + ('; '.join(notes) if notes else '✓'))
-    if len(rows) >= 2:
-        rr = np.array([n_shell / max(n_t, 1) for _, n_shell, n_t, _ in rows])
-        _log(f"      N_shell / n_target over the scan: {np.array2string(rr, precision=2)}  — a constant ≥ 1 means n_target ∝ kT tracks the shell; a ratio that grows with kT means the cap (and the floor at low kT) truncates the sample and the λ_lin(T) curve")
-        _log("      to raise kT: (1) keep N_shell ≤ n_target (thermal_fs_nat_size ∝ kT already, check the table), (2) shell/dk ≥ 1 is automatic when kT grows, (3) _FS_SAMPLING·kT and the thermal threshold need no change, (4) the fixed constants _DQ_FS_VERTEX / _FS_CACHE_TOL do not depend on kT;")
+        _log(f"      {f:>7.2f} {1e3 * T:>8.3f} {T / kB:>7.1f} {n_tgt:>8d} {n_shell:>8d} {n_fs:>6d} {v:>8.3f} {1e3 * shell_E:>10.1f} {ratio:>9.2f} {rank:>3d}/{qm._N_IRREP:<3d} {cond:>9.1e} {'✓' if (clo[0] and clo[3] and clo[4] and clo[5]) else '✗':>7s}  {n_bands} doublet(s); " + ('; '.join(notes) if notes else '✓'))
+    if rows:
+        f1, n1 = max(((f, n) for f, n, _, _ in rows), key=lambda r: r[0] if r[1] < qm._FS_NAT_MAX else -1.0)
+        n_last = rows[-1][1]
+        _log(f"      N_shell(kT) = {[r[1] for r in rows]} at kT/kT0 = {[r[0] for r in rows]};  the shell grows ≈ ∝ kT until the whole fundamental domain is covered, the cap _FS_NAT_MAX = {qm._FS_NAT_MAX} then truncates it at ≈ {solver.kT * qm._FS_NAT_MAX / max(rows[min(range(len(rows)), key=lambda i: abs(rows[i][0] - 1.0))][1], 1):.4f} eV (linear extrapolation of the shell size from kT0)")
+        _log("      to raise kT: nothing has to change while N_shell < _FS_NAT_MAX and the shell is not saturated (x*, the orbital window and the weights are kT-scaled); beyond the cap raise _FS_NAT_MAX or accept truncation;")
         _log("      to LOWER kT (the physical Tc range): shell/dk < 1 first appears — raise _NK (not the constants) or accept an orbit-resolved sample; do not read λ_lin(T) there as smooth")
     return fails
 
+
+def _sector_label(key: tuple) -> str:
+    """Readable sector label: the character plus the library harmonics living in that sector"""
+    t, mx, my = key
+    names = [n + ('*' if n in qm._IRREP_NAMES else '')
+             for n, v in qm._HARMONIC_LIBRARY.items()
+             if qm._irrep_character(v[3]) == key]
+    return f"(TQ{'+' if t > 0 else '-'},mx{'+' if mx > 0 else '-'},my{'+' if my > 0 else '-'}) [{','.join(names[:8])}]"
 
 def test_fs_sector_spectrum(solver, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray | None, Quad67_vec: np.ndarray, n_kspace: float, mu: float, g_t: float, g_J: float, cache: dict, kT_factors: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)) -> None:
     """
@@ -1918,7 +2334,7 @@ def test_fs_sector_spectrum(solver, target_doping: float, M: np.ndarray, Q: floa
     Every gap function of definite symmetry is a 1-D character χ = (t, mx, my) ∈ {±1}³ of the abelian G (t: parity under T_Q: k → k+(π,π); mx, my: parity under kx → −kx, ky → −ky); the eight sectors span its irreps.
 
     Printed: the sector table (λ_top, λ_2, singlet, s / d capture of the leading eigenvector, basis coverage, resolved weight) and the dominant singlet-allowed covered sector with the basis-completeness warning.
-    Checked (these would have caught the loop-indentation regression that returned after the FIRST sector):
+    Checked:
       [1] every one of the 8 sectors has a finite λ_top      [2] V_irrep is exactly block-diagonal in the characters and every active channel has V_ii ≠ 0
       [3] lambda_lin_max is the maximum over the covered sectors and the cache's leading sector is the argmax     [4] frac_seed is normalised and supported on the union of the seeded sectors
       [5] the per-sector report (VectorizedBdG.lambda_channel_decomposition) runs
@@ -1961,7 +2377,7 @@ def test_fs_sector_spectrum(solver, target_doping: float, M: np.ndarray, Q: floa
         best = max(sing, key=lambda r: r['lam'])
         kb = best['key']
         _log(f"  Dominant singlet-allowed, basis-covered sector: {_fs_sector_label(*kb)}   lambda_top = {best['lam']:+.4f}   lambda_2 = {best['lam2']:+.4f}   resolved(active) = {best['resolved']:.1%}")
-        _log({(1, 1, 1): "    -> s-wave (T_Q-even, D2h-A_g)", (-1, 1, 1): "    -> d-wave (T_Q-odd, D2h-A_g)", (1, -1, -1): "    -> g-wave (T_Q-even, D2h-B1g) — NOT in the multipolar SC-AFM hypothesis"}.get(tuple(kb), f"    -> {qm._sector_label(tuple(kb))}"))
+        _log({(1, 1, 1): "    -> s-wave (T_Q-even, D2h-A_g)", (-1, 1, 1): "    -> d-wave (T_Q-odd, D2h-A_g)", (1, -1, -1): "    -> g-wave (T_Q-even, D2h-B1g) — NOT in the multipolar SC-AFM hypothesis"}.get(tuple(kb), f"    -> {_sector_label(tuple(kb))}"))
         if best['resolved'] < 0.9:
             _log(f"    ! basis INCOMPLETE: only {best['resolved']:.1%} of the leading eigenvector is spanned by the active basis; extend qm._HARMONIC_LIBRARY (every library entry is an active channel) and rerun.")
     else:
@@ -1971,7 +2387,7 @@ def test_fs_sector_spectrum(solver, target_doping: float, M: np.ndarray, Q: floa
     names, V, ops = list(qm._IRREP_NAMES), np.asarray(cache['V_irrep']), list(qm._G_OPS)
     n, odd_ok, lam = len(names), bool(cache['odd_channels_ok']), np.asarray(sec_lam, dtype=float)
     finite = bool(np.all(np.isfinite(lam[np.array([bool(qm._SECTOR_MEMBERS[k]) for k in sec_keys])])))
-    block = all(V[a, b] == 0.0 for a in range(n) for b in range(n) if qm._IRREP_CHAR[names[a]] != qm._IRREP_CHAR[names[b]])
+    block = all(V[a, b] == 0.0 for a in range(n) for b in range(n) if _IRREP_CHAR[names[a]] != _IRREP_CHAR[names[b]])
     diag_nz = all(V[i, i] != 0.0 for i in range(n) if odd_ok or qm._IRREP_PARITY[names[i]] > 0)
     covered = [si for si, k in enumerate(ops) if qm._SECTOR_MEMBERS[k] and (odd_ok or all(qm._IRREP_PARITY[names[i]] > 0 for i in qm._SECTOR_MEMBERS[k]))]
     lead_ok = bool(covered and lead == ops[max(covered, key=lambda si: lam[si])] and abs(lam_max - float(np.max(lam[covered]))) < 1e-12)
@@ -1993,182 +2409,124 @@ def test_fs_sector_spectrum(solver, target_doping: float, M: np.ndarray, Q: floa
         _log("      ⚠ channels with frac > 0 but NOT in any seeded sector: " + ', '.join(f"{names[i]}: {frac[i]:.6f}" for i in range(n) if frac[i] > 1e-12 and i not in seeded_ch))
     _log(f"      frac distribution: {np.array2string(frac, precision=4)}")
     checks = (('finite', finite), ('block', block), ('diag_nz', diag_nz), ('lead', lead_ok), ('frac', frac_norm_ok and frac_support_ok))
+    n_kT_fail = _fs_thermal_sampling_vs_kT(solver, M, Q, mu, g_t, g_J, kT_factors)
+    checks = checks + (('nonempty FS sample at every kT', n_kT_fail == 0),)
     _log(f"  {'✓ PASS' if all(v for _, v in checks) else '❌ FAIL'}  ({'all invariants hold' if all(v for _, v in checks) else 'failed check(s): ' + ', '.join(k for k, v in checks if not v)})")
     _log("=" * 108)
 
 
-def test_pair_vertex_symmetry(solver, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67_vec: np.ndarray, n_kspace: float, mu: float, g_t: float, g_J: float, ctx: dict | None = None, swap_tol: float = 1e-9, cap_tol: float = 1e-8, zero_tol: float = 1e-12, quad_tol: float = 0.02, qcp_proximity_thr: float = 0.5, purity_thr: float = 0.9) -> None:
+def test_pair_vertex_symmetry(solver, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67_vec: np.ndarray, n_kspace: float, mu: float, g_t: float, g_J: float, ctx: dict | None = None, swap_tol: float = 1e-9, cap_tol: float = 1e-8, zero_tol: float = 1e-12, quad_tol: float = 0.02, scale_eps: float = 1e-3) -> None:
     """
-    Structural consistency test for the per-pair RPA pairing vertex.
-    Checks (in increasing order of physical significance):
-      (1) Swap symmetry : V(k_i,k_j) == V(k_j,k_i). Tested by calling _pair_vertex_channels_local with (i_idx, j_idx) and (j_idx, i_idx); the two outputs must be identical.
-      (2) V_cap compliance: |V_sum(k_i,k_j)| <= V_cap exactly, for every FS pair.
-      (3) JT-off limit: with V_JT_corr = 0, the JT and cross channel arrays vanish
-          identically, independent of V_JT_corr (which still enters chi_RPA).
-      (4) Spin-off limit: with J_channels = 0, the spin and cross channel arrays
-          vanish identically; V_jt collapses to V_JT_corr^2 * chi0_QQ / (1 - V_JT_corr*chi0_QQ).
-      (5) Quadratic scaling in J1: doubling J_channels[0] (with others held at zero)
-          scales V_spin by 4 in the far-from-QCP, Gamma6-pure, V_cap-unclamped subset.
-          Two independent mechanisms break the naive x4 scaling and are excluded
-          separately rather than conflated into one tolerance:
-            (a) RPA self-consistency in J near the AFM QCP (|V_spin| ~ V_cap scale) —
-                excluded via `qcp_proximity_thr`, as before.
-            (b) Gamma6-Gamma7a/7b channel mixing: V_spin's outer-product structure
-                -J_c J_c' chiR[c,c'] contains J0*J1, J0*J2 cross terms whenever a
-                pair's FS points carry non-negligible Gamma7 weight; this is present
-                even at weak coupling / far from any instability.
-      (6) FS channel-weight composition report (Gamma6/7a/7b), which controls how strongly each spin-channel contribution enters the pair vertex.
+    Structural consistency test of the per-pair RPA pairing vertex of the SCF,  V(g) = [Σ_cd Ξ_cd G_cd,  g_JT·V_jt,  Σ_c g_cx,c Ξ_c]  (nine spin⊗doublet pseudospin channels + the JT channel; form factors of the
+    particle-block Kramers pairs), assembled test-side by `_pair_vertex_rows` from the RPA tables of `_rpa_closure` on the normal-state FS sample of `ctx`, and probed in its limits:
+      (1) Swap symmetry   : V(k_i, k_j) == V(k_j, k_i) for the identity element (M_c → M_c†, Ξ symmetric): the vertex of the swapped row pairs with the same q-table agrees to `swap_tol` (relative to max|V|).
+      (2) V_cap compliance: |ΣV(g)| ≤ V_cap for every FS pair and EVERY group image g ∈ {E, T_Q} × D2h (the cap is enforced per image).
+      (3) JT-off limit    : V_JT_corr = 0  →  V_jt = V_cross = 0 identically (V_JT_corr still enters nothing else once it is zero).
+      (4) Spin-off limit  : exchange tensors → 0 (monkey-patched `p.exchange_tensors`, hence J_q ≡ 0)  →  V_spin = V_cross = 0, and the JT table is the closed form  V_jt = V_JT + V_JT² χ_QQ / det  EXACTLY (block-triangular M4:
+                            adj(M4)_QQ = 1, det = 1 − V_JT χ_QQ, floor-regularised exactly as in the model; χ_QQ and det are those of the same closure), also at pair level (g_JT·V_jt on every unclamped pair).
+      (5) Weak-coupling scaling: exchange tensors → ε·J and 2ε·J (ε = `scale_eps`, far below the AFM instability, so the Stoner guard is inactive):  V_spin ∝ J² (ratio 4),  V_cross ∝ J (ratio 2),  V_jt independent of J (ratio 1),
+                            each up to the O(ε) RPA self-consistency correction (relative tolerance `quad_tol`).
+      (6) Channel-weight composition report (Γ6, Γ7a, Γ7b) of the FS rows and the particle/hole-split bookkeeping of the BdG eigenvectors.
     """
     p = solver.p
-    fs_idx    = ctx['fs_idx']
-    N_fs      = ctx['N_fs']
-    i_idx     = ctx['i_idx']
-    j_idx     = ctx['j_idx']
-    unique_q  = ctx['unique_q']
-    inv_idx   = ctx['inv_idx']
-    E_k_cache = (ctx['ev_n'], ctx['ec_n'])
+    n_s = qm._N_SPIN_CHANNELS
+    fs_idx, fs_band_idx, N_fs = ctx['fs_idx'], ctx['fs_band_idx'], ctx['N_fs']
+    i_idx, j_idx, unique_q, inv_all = ctx['i_idx'], ctx['j_idx'], ctx['unique_q'], ctx['inv_all']
+    zeros_D, zeros_F = np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex)
 
-    # --- Shared vertex parameters -------------------------------------------
-    J_A1g_diag, J_B1g_7a, J_B1g_7b = _exch(p, Q, g_J)
-    J_channels = np.asarray(J_A1g_diag, dtype=float)[0::2]
+    # --- Shared vertex parameters and building blocks (the SCF's own spectrum cache and ∂H/∂Q) ----------------------
+    E_k = solver._get_chi0_norm_cache(M, Q, mu, g_t, g_J, solver._get_vbdg())
     Gamma_M, F_cluster, V_JT_corr, V_cap = _vertex_tuple(solver, target_doping, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
-    dHdQ_precomputed = solver._calc_dHdQ(M, Q, np.zeros(qm._N_DELTA, dtype=complex), mu, g_t, g_J)
+    dHdQ = solver._calc_dHdQ(M, Q, zeros_F, mu, g_t, g_J)
+    doublet, part_ok = _fs_doublets(E_k)
+    spin_ops = _tau_ops(solver)
+    u_fs = doublet(fs_idx, fs_band_idx)
+    u_img, idx_img = _g_images(fs_idx, fs_band_idx, doublet)
+    n_q = len(unique_q)
 
-    def _pair_vertex_channels_local(J_ch, V_corr, ii=None, jj=None):
-        ii_eff = i_idx if ii is None else np.asarray(ii, dtype=int)
-        jj_eff = j_idx if jj is None else np.asarray(jj, dtype=int)
+    def tables(V_corr: float, J_scale: float = 1.0) -> tuple:
+        """(Xi, Xc, Vjt, chi_QQ, det) at every unique q for V_JT_corr = V_corr and exchange tensors J_scale·J (production closure, dressed 10x10 χ_RPA by cofactor adjugate)."""
+        Xi, Xc, Vjt = np.empty((n_q, n_s, n_s)), np.empty((n_q, n_s)), np.empty(n_q)
+        chi_qq, det = np.empty(n_q), np.empty(n_q)
+        with _scaled_exchange(p, J_scale):
+            for iu, q_u in enumerate(unique_q):
+                rpa = solver._rpa_closure(M, Q, zeros_D, zeros_F, mu, g_t, g_J, q_u, Gamma_M, V_corr, E_k, False, dHdQ)
+                Xi[iu], Xc[iu], Vjt[iu] = _vertex_blocks(rpa['J_q'], _chi_rpa(rpa), V_corr)
+                chi_qq[iu], det[iu] = rpa['chi0'][n_s, n_s], rpa['det']
+        return Xi, Xc, Vjt, chi_qq, det
 
-        J_ch_arr = np.asarray(J_ch, dtype=float)
-        J_ch_6 = np.repeat(J_ch_arr, 2)
+    def vertex(tab: tuple, g: int = 0, swap: bool = False, cap: float = V_cap) -> np.ndarray:
+        if swap:
+            return _pair_vertex_rows(solver, tab[:3], cap, spin_ops, u_fs, u_fs, dHdQ, fs_idx, fs_idx, inv_all[0], j_idx, i_idx)
+        return _pair_vertex_rows(solver, tab[:3], cap, spin_ops, u_fs, u_img[g], dHdQ, fs_idx, idx_img[g], inv_all[g], i_idx, j_idx)
 
-        # RPA closure at each unique q
-        n_q = len(unique_q)
-        Xi  = np.empty((n_q, qm._N_CHANNELS, qm._N_CHANNELS))
-        Xc  = np.empty((n_q, qm._N_CHANNELS))
-        Vjt = np.empty(n_q)
-        for u_idx, q_u in enumerate(unique_q):
-            _rpa = solver._rpa_closure(M, Q, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J, q_u, Gamma_M, J_ch_6, V_corr, E_k_cache, False, dHdQ_precomputed)
-            J_q, det, M4 = _rpa['J_q'], _rpa['det'], _rpa['M4']
-            chiR = qm._adjugate(M4) @ _rpa['chi0'] / det
-            Xi[u_idx]  = -np.outer(J_q, J_q) * chiR[:qm._N_CHANNELS, :qm._N_CHANNELS]
-            Xc[u_idx]  = 2.0 * J_q * V_corr * chiR[:qm._N_CHANNELS, qm._N_CHANNELS]
-            Vjt[u_idx] = V_corr + V_corr ** 2 * chiR[qm._N_CHANNELS, qm._N_CHANNELS]
-
-        # ---- FS-pair vertex assembly -------------------------------------
-        s = np.sqrt(np.clip(solver._fs_channel_weights(fs_idx, E_k_cache), 0.0, None))
-        u = s[:, :, None] * s[:, None, :]                # (N_fs, 3, 3)
-
-        V_spin = np.einsum('pcd,pcd,pcd->p',
-                           u[ii_eff], u[jj_eff], Xi[inv_idx],
-                           optimize=True)
-        V_jt   = Vjt[inv_idx]
-        V_cross = np.einsum('pc,pc,pc->p',
-                            s[ii_eff], s[jj_eff], Xc[inv_idx],
-                            optimize=True)
-
-        V_pairs = np.stack([V_spin, V_jt, V_cross])
-        _V_sum = V_pairs.sum(axis=0)
-        _over  = np.abs(_V_sum) > V_cap
-        if np.any(_over):
-            V_pairs[:, _over] *= V_cap / np.abs(_V_sum[_over])
-        return V_pairs
-
-    # Baseline call
-    V_pairs = _pair_vertex_channels_local(J_channels, V_JT_corr)
+    base = tables(V_JT_corr)
+    V_pairs = vertex(base)
 
     # FS channel-weight composition
-    w_fs   = solver._fs_channel_weights(fs_idx, E_k_cache)
-    w_mean = w_fs.mean(axis=0)
-    w_min  = w_fs.min(axis=0)
-    w_max  = w_fs.max(axis=0)
+    w_fs   = solver._fs_channel_weights(fs_idx, E_k, fs_band_idx)
+    w_mean, w_min, w_max = w_fs.mean(axis=0), w_fs.min(axis=0), w_fs.max(axis=0)
 
-    # --- Test 1: swap symmetry ---------------------------------------------
-    V_pairs_swapped = _pair_vertex_channels_local(J_channels, V_JT_corr, ii=j_idx, jj=i_idx)
-    swap_err = float(np.max(np.abs(V_pairs - V_pairs_swapped)))
+    # --- Test 1: swap symmetry (identity element) ---------------------------------------------------------------------
+    V_pairs_swapped = vertex(base, swap=True)
+    swap_err = float(np.max(np.abs(V_pairs - V_pairs_swapped))) / max(float(np.max(np.abs(V_pairs))), 1e-30)
     swap_ok  = swap_err < swap_tol
 
-    # --- Test 2: V_cap compliance ------------------------------------------
-    V_sum   = V_pairs.sum(axis=0)
-    cap_max = float(np.max(np.abs(V_sum)))
+    # --- Test 2: V_cap compliance for every group image ---------------------------------------------------------------
+    cap_max = max(float(np.max(np.abs((V_pairs if g == 0 else vertex(base, g=g)).sum(axis=0)))) for g in range(len(qm._G_OPS)))
     cap_ok  = cap_max <= V_cap * (1.0 + cap_tol)
 
-    # --- Test 3: JT-off limit (V_JT_corr = 0) -------------------------------
-    V_pairs_noJT = _pair_vertex_channels_local(J_channels, 0.0)
+    # --- Test 3: JT-off limit (V_JT_corr = 0) -------------------------------------------------------------------------
+    V_pairs_noJT = vertex(tables(0.0))
     jt_max    = float(np.max(np.abs(V_pairs_noJT[1])))
     cross_max = float(np.max(np.abs(V_pairs_noJT[2])))
     jt_off_ok = (jt_max < zero_tol) and (cross_max < zero_tol)
 
-    # --- Test 4: spin-off limit (J_channels = 0) ---------------------------
-    J_channels_zero = np.zeros(3, dtype=float)
-    V_pairs_noSpin  = _pair_vertex_channels_local(J_channels_zero, V_JT_corr)
+    # --- Test 4: spin-off limit (exchange tensors = 0) ----------------------------------------------------------------
+    tab_noJ = tables(V_JT_corr, 0.0)
+    V_pairs_noSpin = vertex(tab_noJ)
     spin_max    = float(np.max(np.abs(V_pairs_noSpin[0])))
     cross_max_2 = float(np.max(np.abs(V_pairs_noSpin[2])))
     spin_off_ok = (spin_max < zero_tol) and (cross_max_2 < zero_tol)
-
-    # Analytic check (best-effort; may be affected by Moriya+PSD, see docstring)
-    chi0_qq_all = np.array([
-        solver._chi0_channels_raw(M, Q, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J, np.asarray(q_u, dtype=float), E_k_cache, False, dHdQ_precomputed)[qm._N_CHANNELS, qm._N_CHANNELS]
-        for q_u in unique_q
-    ])
-    V_jt_expected_q = (V_JT_corr / np.maximum(1.0 - V_JT_corr * chi0_qq_all, 1e-30))          # = V + V²χ0/(1−Vχ0): bare term + RPA chain
-    V_jt_expected = V_jt_expected_q[inv_idx]
-    unclamped = np.abs(V_pairs_noSpin[1]) < V_cap * (1.0 - 1e-9)
+    Vjt_expected_q = V_JT_corr + V_JT_corr ** 2 * tab_noJ[3] / tab_noJ[4]                  # exact closed form incl. the determinant floor
+    tab_dev = float(np.max(np.abs(tab_noJ[2] - Vjt_expected_q))) / max(float(np.max(np.abs(Vjt_expected_q))), 1e-30)
+    g_jt = _pair_vertex_rows(solver, (np.zeros_like(base[0]), np.zeros_like(base[1]), np.ones(n_q)), np.inf, spin_ops, u_fs, u_img[0], dHdQ, fs_idx, idx_img[0], inv_all[0], i_idx, j_idx)[1]     # pure form factor ½Tr[M_Q†M_Q]
+    unclamped = np.abs(V_pairs_noSpin.sum(axis=0)) < V_cap * (1.0 - 1e-9)
     if np.any(unclamped):
-        vjt_dev = float(np.max(np.abs(V_pairs_noSpin[1][unclamped] - V_jt_expected[unclamped])))
-        vjt_scale = max(float(np.max(np.abs(V_jt_expected[unclamped]))), 1e-12)
-        vjt_rel_dev = vjt_dev / vjt_scale
+        pair_ref = g_jt * Vjt_expected_q[inv_all[0]]
+        pair_dev = float(np.max(np.abs(V_pairs_noSpin[1][unclamped] - pair_ref[unclamped]))) / max(float(np.max(np.abs(pair_ref[unclamped]))), 1e-30)
     else:
-        vjt_rel_dev = float('nan')
-    vjt_formula_ok = np.isfinite(vjt_rel_dev) and vjt_rel_dev < 1e-6
+        pair_dev = float('nan')
+    vjt_formula_ok = bool(tab_dev < 1e-9 and np.isfinite(pair_dev) and pair_dev < 1e-9)
 
-    # --- Test 5: quadratic scaling in J1 -----------------------------------
-    J_channels_2x = J_channels.copy()
-    J_channels_2x[0] *= 2.0
-    V_pairs_2x = _pair_vertex_channels_local(J_channels_2x, V_JT_corr)
+    # --- Test 5: weak-coupling scaling in J ---------------------------------------------------------------------------
+    V_e  = vertex(tables(V_JT_corr, scale_eps))
+    V_2e = vertex(tables(V_JT_corr, 2.0 * scale_eps))
+    scaling = []
+    for ch, (name, expo) in enumerate((("V_spin ∝ J²", 2), ("V_jt  ∝ J⁰", 0), ("V_cross ∝ J", 1))):
+        # channel order of V: [spin, JT, cross];  expected ratio 2**expo
+        ref = V_e[ch]
+        used = (np.abs(V_e.sum(axis=0)) < V_cap * (1.0 - 1e-9)) & (np.abs(V_2e.sum(axis=0)) < V_cap * (1.0 - 1e-9))
+        scale_ch = float(np.max(np.abs(ref[used]))) if np.any(used) else 0.0
+        if scale_ch > 1e-10 * V_cap:
+            dev = float(np.max(np.abs(V_2e[ch][used] - 2.0 ** expo * ref[used]))) / (2.0 ** expo * scale_ch)      # norm-wise: robust against pairs where the leading term cancels
+            scaling.append((name, dev < quad_tol, f"max|V(2ε) − {2 ** expo}·V(ε)| / ({2 ** expo}·max|V(ε)|) = {dev:.3e}  (n = {int(np.sum(used))}/{len(ref)} pairs, ε = {scale_eps:g})"))
+        else:
+            scaling.append((name, True, f"N/A (this vertex part vanishes identically at ε = {scale_eps:g}: max|V| = {scale_ch:.1e} is round-off — e.g. no spin–JT cross vertex without magnetic order; inconclusive)"))
 
-    gamma6_w  = w_fs[:, 0]
-    pure_pair = (gamma6_w[i_idx] > purity_thr) & (gamma6_w[j_idx] > purity_thr)
-    unclamped_pairs = (
-        (np.abs(V_pairs.sum(axis=0))    < V_cap * (1.0 - 1e-9)) &
-        (np.abs(V_pairs_2x.sum(axis=0)) < V_cap * (1.0 - 1e-9)) &
-        (np.abs(V_pairs[0]) > 1e-12) &
-        pure_pair
-    )
-    near_qcp = bool(np.max(np.abs(V_pairs[0])) > qcp_proximity_thr * V_cap)
-    n_pure   = int(np.sum(pure_pair))
-    if near_qcp:
-        quad_dev = float('nan')
-        quad_ok = True          # inconclusive, not a failure
-        quad_note = "N/A (near QCP; chi_RPA is self-consistently J-dependent)"
-    elif n_pure == 0:
-        quad_dev = float('nan')
-        quad_ok = True          # inconclusive, not a failure — no Gamma6-pure pairs to test
-        quad_note = f"N/A (no pairs with both points > {purity_thr:.0%} Gamma6; FS is channel-mixed)"
-    elif np.any(unclamped_pairs):
-        ratio = V_pairs_2x[0][unclamped_pairs] / V_pairs[0][unclamped_pairs]
-        quad_dev = float(np.max(np.abs(ratio - 4.0)))
-        quad_ok = quad_dev < quad_tol
-        quad_note = f"max|ratio − 4| = {quad_dev:.3e}  (n={int(np.sum(unclamped_pairs))}/{n_pure} pure pairs used)"
-    else:
-        quad_dev = float('nan')
-        quad_ok  = False
-        quad_note = "no unclamped, Gamma6-pure pairs available for scaling test"
-
-    # Verdict 
+    # Verdict
     checks = [
-        ("swap symmetry V(k,k')=V(k',k)", swap_ok,  f"max|Δ| = {swap_err:.2e}"),
-        ("V_cap compliance",              cap_ok,   f"max|V_sum| = {cap_max:.4e} (cap = {V_cap:.4e})"),
+        ("swap symmetry V(k,k')=V(k',k)", swap_ok,  f"max|Δ|/max|V| = {swap_err:.2e}"),
+        ("V_cap compliance (all images)", cap_ok,   f"max|V_sum| = {cap_max:.4e} (cap = {V_cap:.4e})"),
         ("V_JT_corr=0 → V_jt=V_cross=0",   jt_off_ok, f"max|V_jt|={jt_max:.2e}  max|V_cross|={cross_max:.2e}"),
-        ("J_channels=0 → V_spin=V_cross=0", spin_off_ok, f"max|V_spin|={spin_max:.2e}  max|V_cross|={cross_max_2:.2e}"),
-        ("V_jt analytic form",            vjt_formula_ok, f"rel dev = {vjt_rel_dev:.2e}"),
-        ("V_spin ∝ J1² (quadratic)",      quad_ok,  quad_note),
-    ]
+        ("J=0 → V_spin=V_cross=0",         spin_off_ok, f"max|V_spin|={spin_max:.2e}  max|V_cross|={cross_max_2:.2e}"),
+        ("V_jt analytic form (J=0)",       vjt_formula_ok, f"table rel dev = {tab_dev:.2e}   pair rel dev = {pair_dev:.2e}"),
+    ] + [(f"{name} (weak coupling)", ok, info) for name, ok, info in scaling]
 
     _log("=" * 78)
     _log(f"  Q={Q:+.5f}  M={np.array2string(np.asarray(M), precision=4)}  n={n_kspace:.6f}  mu={mu:+.6f}")
-    _log(f"  N_fs={N_fs}   N_q={len(unique_q)}   N_pairs={len(i_idx)}")
-    _log(f"  J_channels (per-bond) = {np.array2string(np.asarray(J_channels), precision=5)}")
-    _log(f"  V_JT_corr={V_JT_corr:.4e}  V_cap={V_cap:.4e}")
+    _log(f"  N_fs={N_fs}   N_q={n_q}   N_pairs={len(i_idx)}   group images = {len(qm._G_OPS)}   k-points with exact particle/hole split: {int(np.sum(part_ok))}/{len(part_ok)}")
+    _log(f"  V_JT_corr={V_JT_corr:.4e}  V_cap={V_cap:.4e}  Γ_M={float(np.max(np.atleast_1d(Gamma_M))):.4e}")
     _log()
     _log("  FS channel-weight composition (Γ6, Γ7a, Γ7b) — Σ_c w_c(k) = 1:")
     _log(f"    mean : {np.array2string(w_mean, precision=4)}")
@@ -2187,9 +2545,6 @@ def test_pair_vertex_symmetry(solver, target_doping: float, M: np.ndarray, Q: fl
         _log("           and reduces to the expected limits.")
     else:
         _log(f"  VERDICT: PARTIAL — {n_fail}/{len(checks)} checks failed.")
-        # Differentiate a genuine numerical failure from a Moriya/PSD artifact
-        if not vjt_formula_ok and vjt_formula_ok is not None:
-            _log("  Note: the V_jt analytic-form check can fail spuriously when the 4×4 PSD projection modifies χ₀_QQ.")
     _log("=" * 78)
 
 
@@ -2255,8 +2610,7 @@ def test_hessian_inactive_linear_coupling(solver, target_doping: float, M: np.nd
 
 
 def test_irrep_projection_of_FS_eigenvector(solver, target_doping: float, M_bdg: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67_vec: np.ndarray, n_bdg: float, mu_bdg: float, g_t: float, g_J: float,
-                                            degen_rel_tol: float = 2e-2, degen_max_dim: int = 8,
-                                            sym_tol: float = 1e-6, sector_tol: float = 1e-6, closure_tol: float = 1e-8, verbose: bool = False) -> dict | None:
+                                            degen_rel_tol: float = 2e-2, degen_max_dim: int = 8, sym_tol: float = 1e-6, sector_tol: float = 1e-6, closure_tol: float = 1e-8, verbose: bool = False) -> dict | None:
     """
     Leading-sector eigenvector irrep projection (library + beyond-library harmonics), plus the multi-sector seed direction.
 
@@ -2311,14 +2665,14 @@ def test_irrep_projection_of_FS_eigenvector(solver, target_doping: float, M_bdg:
         return {'verdict': 'INVALID', 'reason': 'no sector data in cache'}
 
     # --- Inversion symmetry of the Fermi surface pattern ---
-    perm, closure_residual = _inversion_permutation(fs_pts)
+    perm, closure_residual = _inversion_permutation(fs_pts, np.asarray(cache['fs_band_idx'], dtype=int))
     involution = bool(np.array_equal(perm[perm], np.arange(N)))
     closed     = bool(closure_residual < closure_tol and involution)
 
     if not closed:
         if verbose:
-            _log(f"[kernel-parity] FS sample is NOT inversion-closed (res={clos:.2e}, involution={involution}) — parity is undefined")
-        return out
+            _log(f"[kernel-parity] FS sample is NOT inversion-closed (res={closure_residual:.2e}, involution={involution}) — parity is undefined")
+        return {'verdict': 'INVALID', 'reason': 'FS sample not inversion-closed'}
 
     # --- Locate the leading sector in the cache ---
     si_lead  = list(sec_keys).index(leading_sector)
@@ -2352,7 +2706,7 @@ def test_irrep_projection_of_FS_eigenvector(solver, target_doping: float, M_bdg:
     my_ok    = bool(cache.get('fs_closed_my',  False))
     w_sym_ok = bool(cache.get('fs_weight_sym_ok', False))
     w_asym   = float(cache.get('fs_weight_asym', float('nan')))
-    # seed direction of the SCF (cache['frac_seed_signed']) must live in the parity block of the leading sector (this check used to sit in the parity-only cache test)
+    # seed direction of the SCF (cache['frac_seed_signed']) must live in the parity block of the leading sector
     _seed = cache.get('frac_seed_signed')
     if _seed is not None:
         _seed = np.asarray(_seed)
@@ -2889,7 +3243,7 @@ def test_landau_first_order_criterion(solver, target_doping: float, M_sc: np.nda
 
     # Q=0 centred cache: the Landau expansion is around Q=0, so use a cache built there
     Gamma_M0, _Fcl0, VJT, V_cap0, _Fcan0 = solver._make_vertex_params(target_doping, M_sc, 0.0, zero_D, zero_D, mu_sc, g_t, g_J)
-    cache0 = solver.compute_pairing_kernel_and_build_cache(target_doping, M_sc, 0.0, mu_sc, g_t, g_J, p.exchange_channels(0.0, g_J)[0], Gamma_M0, VJT, V_cap0)
+    cache0 = solver.compute_pairing_kernel_and_build_cache(target_doping, M_sc, 0.0, mu_sc, g_t, g_J, Gamma_M0, VJT, V_cap0)
 
     def _profile(D_ref, Quad67_ref, s):
         """F_tot(Q) for (s·D_ref, s·Quad67_ref), μ(Q) re-solved inside _make_Q_profile."""
@@ -3068,16 +3422,14 @@ def test_rpa_determinant_coupling_isolation(solver, target_doping: float, M_bdg:
 
     def _vertex_from_chiR(J_q: np.ndarray, chiR: np.ndarray, V_eff: float, V_cap: float) -> float:
         """
-        Scalar pairing vertex from the dressed susceptibility
-        χ_RPA = M4⁻¹ χ₀ = adj(M4)·χ₀ / det(M4).
+        Scalar pairing vertex (all pair form factors set to 1) from the dressed susceptibility χ_RPA = M4⁻¹ χ₀ = adj(M4)·χ₀ / det(M4):
+        Σ_cd Ξ_cd + Σ_c Ξ_c + V_jt with the model's blocks (`_vertex_blocks`), clamped to ±V_cap.
 
-        J_q : (3,) per-channel exchange [J_Γ6(q), J_Γ7a(q), J_Γ7b(q)]
-        chiR: (4, 4) dressed susceptibility in basis [S_Γ6, S_Γ7a, S_Γ7b, Q]
+        J_q : (9, 9) exchange matrix J(q) in the basis (τ_x, τ_y, τ_z) ⊗ (Γ6, Γ7a, Γ7b)
+        chiR: (10, 10) dressed susceptibility in the basis [9 spin⊗doublet channels, Q]
         """
-        V_spin_mat = -np.outer(J_q, J_q) * chiR[:qm._N_CHANNELS, :qm._N_CHANNELS]
-        V_jt_val   = V_eff ** 2 * chiR[qm._N_CHANNELS, qm._N_CHANNELS]
-        V_cross_v  = 2.0 * J_q * V_eff * chiR[:qm._N_CHANNELS, qm._N_CHANNELS]
-        V_sum = float(V_spin_mat.sum() + V_jt_val + V_cross_v.sum())
+        Xi, Xc, Vjt = _vertex_blocks(J_q, chiR, V_eff)
+        V_sum = float(Xi.sum() + Xc.sum() + Vjt)
         if abs(V_sum) > V_cap:
             V_sum = math.copysign(V_cap, V_sum)
         return V_sum
@@ -3086,34 +3438,14 @@ def test_rpa_determinant_coupling_isolation(solver, target_doping: float, M_bdg:
     V_uncoupled = np.empty(n_q, dtype=float)
 
     for u_idx, q_u in enumerate(unique_q):
-        rpa = solver._rpa_closure(M_bdg, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, q_u, Gamma_M, J_A1g_diag, V_JT_corr, (ev, ec), False, dHdQ)
-
-        J_q, det, M4, chi0 = rpa['J_q'], rpa['det'], rpa['M4'], rpa['chi0']
+        rpa = solver._rpa_closure(M_bdg, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, q_u, Gamma_M, V_JT_corr, (ev, ec), False, dHdQ)
+        J_q = rpa['J_q']
 
         # ---- Coupled: full χ_RPA = M4⁻¹ χ₀ ------------------------------
-        chiR_full = qm._adjugate(M4) @ chi0 / det
-        V_coupled[u_idx] = _vertex_from_chiR(J_q, chiR_full, V_JT_corr, V_cap)
+        V_coupled[u_idx] = _vertex_from_chiR(J_q, _chi_rpa(rpa), V_JT_corr, V_cap)
 
-        # ---- Uncoupled: χ_SQ ≡ χ_QS ≡ 0 --------------------------------
-        chi0_mod = chi0.copy()
-        chi0_mod[:qm._N_CHANNELS, qm._N_CHANNELS] = 0.0
-        chi0_mod[qm._N_CHANNELS, :qm._N_CHANNELS] = 0.0
-
-        U_mod = np.diag([
-            float(J_q[0]), float(J_q[1]), float(J_q[2]), float(V_JT_corr)
-        ])
-        M4_mod = np.eye(qm._N_CHANNELS + 1) - chi0_mod @ U_mod
-
-        det_mod   = float(np.linalg.det(M4_mod))
-        det_floor = max(qm._MATH_EPS, 1e-4 * float(np.linalg.norm(M4_mod)))
-        if abs(det_mod) < det_floor:
-            det_safe_mod = (math.copysign(det_floor, det_mod)
-                            if det_mod != 0.0 else det_floor)
-        else:
-            det_safe_mod = det_mod
-
-        chiR_mod = qm._adjugate(M4_mod) @ chi0_mod / det_safe_mod
-        V_uncoupled[u_idx] = _vertex_from_chiR(J_q, chiR_mod, V_JT_corr, V_cap)
+        # ---- Uncoupled: χ_SQ ≡ χ_QS ≡ 0 (spin–Q blocks of χ₀ zeroed, M4 rebuilt) ----
+        V_uncoupled[u_idx] = _vertex_from_chiR(J_q, _chi_rpa_uncoupled(rpa, V_JT_corr), V_JT_corr, V_cap)
 
     V_diff = V_coupled - V_uncoupled
 
@@ -3503,7 +3835,7 @@ def _orbital_selective_gutzwiller_necessity_test(solver, Q: float, target_doping
     p = solver.p
     _Dzero = np.zeros(qm._N_DELTA, dtype=complex)
     _Fzero = np.zeros(qm._N_DELTA, dtype=float)
-    fs_pts, vF_vec, _, _ = solver._get_fs_points(M_bdg, Q, mu, g_t, g_J)
+    fs_pts, vF_vec, _, _, _ = solver._get_fs_points(M_bdg, Q, mu, g_t, g_J)
     vF_mag = np.linalg.norm(vF_vec, axis=1)
     kx, ky = fs_pts[:, 0], fs_pts[:, 1]
     n_pts = len(fs_pts)
@@ -3799,9 +4131,9 @@ def test_pair_correlator_and_quadrupole(solver, target_doping: float, M: np.ndar
         pc, q67 = _eval(dv, zero_Q67)
         Fa, Qa = np.abs(pc[idx7a]), np.abs(q67[idx7a])
         diag_min = min(diag_min, float(Fa[i_c]))
-        ci = qm._IRREP_CHAR[nm_c]
+        ci = _IRREP_CHAR[nm_c]
         for j_c, nj_c in enumerate(names):
-            cj = qm._IRREP_CHAR[nj_c]
+            cj = _IRREP_CHAR[nj_c]
             if cj != ci:
                 if cj[1:] != ci[1:]:
                     if Fa[j_c] > leak_m:
@@ -4059,11 +4391,11 @@ def test_superexchange_convention_and_Heisenberg_factor(solver, target_doping: f
     Non-tautological test of the multipolar superexchange of the CURRENT model: d¹–p–d² cluster ED per bond direction (Slater–Koster ligand hopping ∝ d^(−n/2) with the B1g bond length, Q-independent direct dd hopping,
     full Kanamori), the energy-INDEPENDENT Bloch–des Cloizeaux (BdC) H_eff on the 36-state d¹d¹ reference space, κ_c = J_axis/(4 s_eff²) per doublet, κ(Q) on a Q grid (cubic spline, d^−p continuation),
     exchange_channels(Q) = (½ g_J (κ_x + κ_y), ½ g_J (κ^B1g_x − κ^B1g_y)).
-    [1] mirror: the standalone extraction here reproduces the model's κ(Q=0) per bond and p._kappa_Q layout        [2] BdC on the 36-state space: exact eigenvalues, Hermitian, reference space isolated
+    [1] mirror: the standalone extraction here reproduces the model's κ(Q) per bond and the 64-component p._kappa_Q layout [κ_x(3), κ_y(3), c_x(27), c_y(27), κ^B1g_x(2), κ^B1g_y(2)]       [2] BdC on the 36-state space: exact eigenvalues, Hermitian, reference space isolated
     [3] Pauli tensor of each doublet⊗doublet block, Wigner–Eckart: κ = 4·n·c·n/(4 s_eff²) recomputed from c        [4] cross-doublet κ^B1g: how well the product form M⊗M† describes the Γ6↔Γ7 block, selection rule
     [5] κ(Q): spline reproduces the ED at nodes and between them; B1g covariance κ_x(Q) = κ_y(−Q); continuation beyond the grid is C¹
     [6] code chain exchange_channels (A1g even, B1g odd in Q)       [7] direct dd hopping: its interference with the ligand path and the isolation of the reference space over the grid
-    [8] weighted ZSA comparison and the SK(+dd) cluster vs the legacy orbital-isotropic cluster (symmetry-artefact probe)       [9] scans over t_pd, U_dd, J_H (Γ6).
+    [8] weighted ZSA comparison       [9] scans over t_pd, U_dd, J_H (Γ6).
     """
     p = solver.p
     n_fail = 0
@@ -4081,10 +4413,12 @@ def test_superexchange_convention_and_Heisenberg_factor(solver, target_doping: f
     kmod = p._kappa_Q(0.0)
     kx, cx_ = _cluster_kappas_of(cl['x'])
     ky, cy_ = _cluster_kappas_of(cl['y'])
-    d1 = max(np.max(np.abs(kx - p.kappa_doublets_x)), np.max(np.abs(ky - p.kappa_doublets_y)), np.max(np.abs(0.5 * (cx_ + cy_) - p.kappa_cross)), np.max(np.abs(np.concatenate([kx, ky, cx_, cy_]) - kmod)))
+    d1 = max(np.max(np.abs(kx - p.kappa_doublets_x)), np.max(np.abs(ky - p.kappa_doublets_y)), np.max(np.abs(0.5 * (cx_ + cy_) - p.kappa_cross)), np.max(np.abs(_kappa_vector(0.0, pars, **kwd) - kmod)))
+    dH = max(float(np.max(np.abs(p._cluster_kappas(Qv) - _kappa_vector(Qv, pars, **kwd)))) for Qv in (0.0, 0.03))
+    d1 = max(d1, dH)
     ok = d1 < 1e-6 * max(1.0, float(np.max(np.abs(p.kappa_doublets))))
     n_fail += (not ok)
-    _log(f"  [1] mirror of ModelParams: κ(Γ6/Γ7a/Γ7b) x {np.array2string(kx, precision=5)}  y {np.array2string(ky, precision=5)}  κ^B1g(7a, 7b) x {np.array2string(cx_, precision=4)} y {np.array2string(cy_, precision=4)}   max|Δ| to the model (spline at Q = 0) = {d1:.1e}   {'✓ PASS' if ok else '❌ FAIL'}")
+    _log(f"  [1] mirror of ModelParams: κ(Γ6/Γ7a/Γ7b) x {np.array2string(kx, precision=5)}  y {np.array2string(ky, precision=5)}  κ^B1g(7a, 7b) x {np.array2string(cx_, precision=4)} y {np.array2string(cy_, precision=4)}   max|Δ| to the model (spline at Q = 0, and the full 64-component ED vector of `_cluster_kappas` (no spline) at Q = 0, 0.03) = {d1:.1e}   {'✓ PASS' if ok else '❌ FAIL'}")
     _log()
 
     # [2], [3] per bond and doublet
@@ -4147,21 +4481,23 @@ def test_superexchange_convention_and_Heisenberg_factor(solver, target_doping: f
     Qg = np.linspace(-qm._KAPPA_Q_GRID_MAX, qm._KAPPA_Q_GRID_MAX, qm._KAPPA_Q_GRID_N)
 
     def ed(Qv):
-        return np.concatenate([_cluster_kappas_of(_cluster_36(*pars, ax=ax, Q=Qv, V_ddpi=p.V_ddpi, rho_dddelta=p.rho_dddelta_over_pi, M_axis=p.M_axis))[i] for ax in 'xy' for i in (0,)] +
-                              [_cluster_kappas_of(_cluster_36(*pars, ax=ax, Q=Qv, V_ddpi=p.V_ddpi, rho_dddelta=p.rho_dddelta_over_pi, M_axis=p.M_axis))[1] for ax in 'xy'])
+        return _kappa_vector(Qv, pars, **kwd)
     nodes = (0, qm._KAPPA_Q_GRID_N // 4, qm._KAPPA_Q_GRID_N - 1)
     e_node = max(float(np.max(np.abs(p._kappa_Q(float(Qg[i])) - ed(float(Qg[i]))))) for i in nodes)
     mids = [0.5 * (Qg[i] + Qg[i + 1]) for i in (qm._KAPPA_Q_GRID_N // 2, qm._KAPPA_Q_GRID_N - 2)]
     e_mid = max(float(np.max(np.abs(p._kappa_Q(float(q)) - ed(float(q))) / np.maximum(np.abs(ed(float(q))), 1e-3))) for q in mids)
     cov = max(float(np.max(np.abs(p._kappa_Q(q)[0:3] - p._kappa_Q(-q)[3:6]))) for q in (0.02, 0.07, 0.15))
-    cov_c = max(float(np.max(np.abs(p._kappa_Q(q)[6:8] - p._kappa_Q(-q)[8:10]))) for q in (0.02, 0.07, 0.15))
-    ok5 = e_node < 1e-8 and e_mid < spline_tol and cov < 1e-6 and cov_c < 1e-8
+    cov_c = max(float(np.max(np.abs(p._kappa_Q(q)[60:62] - p._kappa_Q(-q)[62:64]))) for q in (0.02, 0.07, 0.15))
+    cov_t = max(float(np.max(np.abs(np.linalg.norm(p._kappa_Q(q)[6:33].reshape(3, 3, 3), axis=(1, 2)) - np.linalg.norm(p._kappa_Q(-q)[33:60].reshape(3, 3, 3), axis=(1, 2))))) for q in (0.02, 0.07, 0.15))      # C4 covariance of the pseudospin tensors: ‖c_x(Q)‖_F = ‖c_y(−Q)‖_F
+    ok5 = e_node < 1e-8 and e_mid < spline_tol and cov < 1e-6 and cov_c < 1e-8 and cov_t < 1e-8
     e0, e1 = qm._KAPPA_Q_GRID_MAX, qm._KAPPA_Q_GRID_MAX + 1e-7
     jump = float(np.max(np.abs(p._kappa_Q(e1) - p._kappa_Q(e0))))
     slope = float(np.max(np.abs(p._kappa_Q(e1) - p._kappa_Q(e0)) / 1e-7))
     n_fail += (not ok5)
-    _log(f"  [5] κ(Q) on |Q| ≤ {qm._KAPPA_Q_GRID_MAX} Å ({qm._KAPPA_Q_GRID_N} nodes): spline − ED at nodes {e_node:.1e}; relative spline error between nodes {e_mid:.1e} (≤ {spline_tol:.0e});  B1g covariance κ_x(Q) = κ_y(−Q): {cov:.1e} (intra), {cov_c:.1e} (cross)   {'✓ PASS' if ok5 else '❌ FAIL'}")
+    _log(f"  [5] κ(Q) on |Q| ≤ {qm._KAPPA_Q_GRID_MAX} Å ({qm._KAPPA_Q_GRID_N} nodes): spline − ED at nodes {e_node:.1e}; relative spline error between nodes {e_mid:.1e} (≤ {spline_tol:.0e});  B1g covariance κ_x(Q) = κ_y(−Q): {cov:.1e} (axis), {cov_c:.1e} (cross), {cov_t:.1e} (‖c_ab‖_F)   {'✓ PASS' if ok5 else '❌ FAIL'}")
     _log(f"      beyond the grid: jump over 1e-7 Å at the edge {jump:.1e}, |dκ/dQ| there {slope:.2e} eV/Å (a jump ≫ slope·1e-7 would mean a discontinuity)   {'✓' if jump < 10.0 * slope * 1e-7 + 1e-9 else '✗'}")
+    ext = [(q, float(np.max(np.abs(p._kappa_Q(q) - ed(q)) / np.maximum(np.abs(ed(q)), 1e-3)))) for q in (0.08, qm._KAPPA_Q_ISO_WARN, -qm._KAPPA_Q_ISO_WARN)]
+    _log('      continuation beyond the grid vs ED: ' + ', '.join(f'|Q| = {abs(q):.2f}: {e:.1%}' for q, e in ext) + '   ' + ('✓' if max(e for _, e in ext) < 0.05 else '✗ the d^−p continuation departs from the cluster ED by more than 5% inside the window the SCF may visit: enlarge _KAPPA_Q_GRID_MAX or accept the extrapolation error'))
     _log(f"      κ_x(Γ6) at Q = 0 / ±{qm._KAPPA_Q_GRID_MAX}: {p._kappa_Q(0.0)[0]:+.5f} / {p._kappa_Q(qm._KAPPA_Q_GRID_MAX)[0]:+.5f} / {p._kappa_Q(-qm._KAPPA_Q_GRID_MAX)[0]:+.5f}   (x bond shortens for Q > 0)")
     _log()
 
@@ -4171,14 +4507,16 @@ def test_superexchange_convention_and_Heisenberg_factor(solver, target_doping: f
     for Qv in (0.0, 0.013, -0.013, 0.05):
         k = p._kappa_Q(Qv)
         J_A, J_B = p.exchange_channels(Qv, g_J)
-        ok6 &= bool(np.allclose(J_A, np.repeat(0.5 * g_J * (k[0:3] + k[3:6]), 2), rtol=1e-12, atol=1e-14) and np.allclose(J_B, 0.5 * g_J * (k[6:8] - k[8:10]), rtol=1e-12, atol=1e-14))
+        ok6 &= bool(np.allclose(J_A, np.repeat(0.5 * g_J * (k[0:3] + k[3:6]), 2), rtol=1e-12, atol=1e-14) and np.allclose(J_B, 0.5 * g_J * (k[60:62] - k[62:64]), rtol=1e-12, atol=1e-14))
+        Jx_t, Jy_t = p.exchange_tensors(Qv, g_J)
+        ok6 &= bool(np.allclose(Jx_t, 4.0 * g_J * k[6:33].reshape(3, 3, 3), rtol=1e-12, atol=1e-14) and np.allclose(Jy_t, 4.0 * g_J * k[33:60].reshape(3, 3, 3), rtol=1e-12, atol=1e-14))
     JA_p, JB_p = p.exchange_channels(0.013, g_J)
     JA_m, JB_m = p.exchange_channels(-0.013, g_J)
     even_ok = bool(np.allclose(JA_p, JA_m, rtol=1e-6, atol=1e-12))
     odd_ok = bool(np.allclose(JB_p, -JB_m, rtol=1e-6, atol=1e-12))
     n_fail += (not ok6) + (not even_ok) + (not odd_ok)
     J0_A, J0_B = p.exchange_channels(0.0, g_J)
-    _log(f"  [6] code chain (g_J(δ={target_doping}) = {g_J:.6f}): J_A1g = ½ g_J (κ_x + κ_y), J_B1g = ½ g_J (κ^B1g_x − κ^B1g_y)   {'✓ PASS' if ok6 else '❌ FAIL'};   J_A1g even in Q: {'✓' if even_ok else '❌ FAIL'};   J_B1g odd in Q: {'✓' if odd_ok else '❌ FAIL'}")
+    _log(f"  [6] code chain (g_J(δ={target_doping}) = {g_J:.6f}): J_A1g = ½ g_J (κ_x + κ_y), J_B1g = ½ g_J (κ^B1g_x − κ^B1g_y), exchange_tensors = 4 g_J c_x/y   {'✓ PASS' if ok6 else '❌ FAIL'};   J_A1g even in Q: {'✓' if even_ok else '❌ FAIL'};   J_B1g odd in Q: {'✓' if odd_ok else '❌ FAIL'}")
     _log(f"      J_A1g(Γ6, Q=0) = {J0_A[0]:.6e} eV   J_B1g(Q=0) = {np.array2string(J0_B, precision=3)}   J_A1g(Γ6)/J_ZSA = {J0_A[0] / J_ZSA:.3f}")
     _log()
 
@@ -4190,22 +4528,22 @@ def test_superexchange_convention_and_Heisenberg_factor(solver, target_doping: f
         import dataclasses
         p2 = dataclasses.replace(p, V_ddpi=0.05, rho_dddelta_over_pi=-0.25)
         k2 = _extract_all_kappas(*pars, bond='xy', M_axis=p.M_axis, V_ddpi=0.05, rho_dddelta=-0.25)
-        d2 = max(float(np.max(np.abs(k2[3] - p2.kappa_doublets))), float(np.max(np.abs(k2[4] - p2.kappa_cross))), float(np.max(np.abs(p2._kappa_Q(0.04) - np.concatenate([_cluster_kappas_of(_cluster_36(*pars, ax=a, Q=0.04, V_ddpi=0.05, rho_dddelta=-0.25, M_axis=p.M_axis))[0] for a in 'xy'] + [_cluster_kappas_of(_cluster_36(*pars, ax=a, Q=0.04, V_ddpi=0.05, rho_dddelta=-0.25, M_axis=p.M_axis))[1] for a in 'xy'])))))
+        d2 = max(float(np.max(np.abs(k2[3] - p2.kappa_doublets))), float(np.max(np.abs(k2[4] - p2.kappa_cross))), float(np.max(np.abs(p2._kappa_Q(0.04) - _kappa_vector(0.04, pars, V_ddpi=0.05, rho_dddelta=-0.25, M_axis=p.M_axis)))))
         okd = d2 < max(1e-9, spline_tol * float(np.max(np.abs(p2.kappa_doublets))))
         n_fail += (not okd)
         _log(f"      trial model V_ddπ = +50 meV, ρ = −0.25: κ̄ = {np.array2string(p2.kappa_doublets, precision=5)} (ratio to no-dd {np.array2string(p2.kappa_doublets / np.where(np.abs(k_nodd) > 1e-12, k_nodd, np.nan), precision=3)});  standalone extraction vs ModelParams (Q = 0 and Q = 0.04): max|Δ| = {d2:.1e}   {'✓ PASS' if okd else '❌ FAIL'}")
-    wi, wo = p._clu['iso']
+    iso_pts = [(ax, q, _cluster_36(*pars, ax=ax, Q=q, V_ddpi=p.V_ddpi, rho_dddelta=p.rho_dddelta_over_pi, M_axis=p.M_axis)) for ax in 'xy' for q in (0.0, qm._KAPPA_Q_GRID_MAX, qm._KAPPA_Q_ISO_WARN)]
+    wi, wo = min(c_['w_in'] for _, _, c_ in iso_pts), max(c_['w_out'] for _, _, c_ in iso_pts)
     ok7 = wi >= 0.5 and wo <= 0.5 * wi
-    _log(f"      worst reference-space isolation over the Q grid: w_in ≥ {wi:.3f}, w_out ≤ {wo:.3f}   {'✓' if ok7 else '✗ not isolated at the grid edge: reduce _KAPPA_Q_GRID_MAX (κ there is a quasi-degenerate projection)'}")
+    _log(f"      worst reference-space isolation at Q = 0, ±_KAPPA_Q_GRID_MAX and ±_KAPPA_Q_ISO_WARN: w_in ≥ {wi:.3f}, w_out ≤ {wo:.3f}   {'✓' if ok7 else '✗ not isolated within the visited |Q| window: κ there is a quasi-degenerate projection'}")
     _log()
 
-    # [8] weighted ZSA, SK(+dd) vs isotropic legacy cluster
+    # [8] weighted ZSA comparison
     w = np.asarray(M_channels_for_weighting, dtype=float) ** 2 if M_channels_for_weighting is not None else np.array([0.95, 0.04, 0.01])
     w = w / max(w.sum(), 1e-20)
     J_w = float(np.dot(w, p.kappa_doublets))
     _log(f"  [8] ZSA comparison: weights (M²) Γ6 {w[0]:.4f} Γ7a {w[1]:.4f} Γ7b {w[2]:.4f}   κ̄ = {np.array2string(p.kappa_doublets, precision=5)} eV   weighted {J_w:.6e} eV   J_weighted/J_ZSA = {J_w / J_ZSA:.3f}")
-    iso = _extract_all_kappas(*pars, bond='iso', M_axis=p.M_axis)
-    _log(f"      exchange probe (diagnostic, never enters the kernel): κ_iso = {np.array2string(iso[3], precision=5)}   κ_model = {np.array2string(p.kappa_doublets, precision=5)}   κ_model/κ_iso = {np.array2string(p.kappa_doublets / np.maximum(np.abs(iso[3]), qm._MATH_EPS), precision=3)}   max anisotropy (model clusters) {max(r['aniso'] for r in per.values()):.2e}")
+    _log(f"      max anisotropy of the model clusters' doublet blocks {max(r['aniso'] for r in per.values()):.2e}")
     _log()
 
     # [9] scans
@@ -4213,13 +4551,13 @@ def test_superexchange_convention_and_Heisenberg_factor(solver, target_doping: f
         if values is None:
             return
         _log(f"  [9] scan over {scan_name} (Γ6, bond-mean κ, direct dd as in the model)")
-        _log(f"      {'val':>9s} {'κ_Γ6':>12s} {'κ_Γ6/κ_iso':>12s}")
+        _log(f"      {'val':>9s} {'κ_Γ6':>12s} {'κ_Γ6/J_ZSA':>12s}")
         for v in values:
             q = dict(zip(('t_pd', 'Delta_CT', 'U_dd', 'lambda_soc', 'Delta_tetra', 'Delta_B1g_static', 'Upp_ratio_bare', 'J_H_ratio', 'Z'), pars))
             q[kw] = v / p.U_dd if kw == 'J_H_ratio' else v
             kk = _extract_all_kappas(*q.values(), bond='xy', **kwd)[3][0]
-            ki = _extract_all_kappas(*q.values(), bond='iso', M_axis=p.M_axis)[3][0]
-            _log(f"      {v:>9.4f} {kk:>+12.6f} {kk / ki if abs(ki) > 1e-12 else float('nan'):>12.4f}")
+            jz = 4.0 * q['t_pd'] ** 4 / (q['Delta_CT'] ** 2 * q['U_dd'])
+            _log(f"      {v:>9.4f} {kk:>+12.6f} {kk / jz:>12.4f}")
         _log()
     _scan('t_pd', t_pd_scan, 't_pd')
     _scan('U_dd', U_dd_scan, 'U_dd')
@@ -4557,7 +4895,7 @@ def compute_G_instability(solver, target_doping: float, M: float, mu: float, n_k
     ev, ec = solver._get_chi0_norm_cache(M_vec, 0.0, mu, g_t, g_J, solver._get_vbdg())
     _, chi_SQ_q0, _, chi_QQ_q0 = _susceptibilities_sc(solver, M_vec, 0.0, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), n_kspace, mu, g_t, g_J, np.zeros(2), _Gamma_M, (ev, ec), apply_diamagnetic_QQ=True)
 
-    _rpa_afm_G = solver._rpa_closure(M_vec, 0.0, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J, np.array([np.pi, np.pi]), _Gamma_M, J_A1g_diag, _V_JT_corr, (ev, ec), True)
+    _rpa_afm_G = solver._rpa_closure(M_vec, 0.0, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J, np.array([np.pi, np.pi]), _Gamma_M, _V_JT_corr, (ev, ec), True)
     chi_SS_afm = _rpa_afm_G['chi_SS']
     stoner_afm = _rpa_afm_G['stoner']
 
@@ -4954,49 +5292,31 @@ def _compute_rpa_vertices(solver, ref: FSReference, pref: RPAPrefactors, M: np.n
         ev, ec = spectrum
 
     dHdQ = solver._calc_dHdQ(M, Q, Quad67_vec, mu, g_t, g_J)
-    J_A1g_diag, _, _ = _exch(solver.p, Q, g_J)
-    _n_ch = qm._N_CHANNELS
-
     def _clamp(x):
         return math.copysign(V_cap, x) if abs(x) > V_cap else x
 
     def _vertex_scalar(J_q, chiR):
-        V_spin_mat = -np.outer(J_q, J_q) * chiR[:_n_ch, :_n_ch]
-        V_jt_val   = pref.V_JT_corr + pref.V_JT_corr ** 2 * chiR[_n_ch, _n_ch]
-        V_cross_v  = 2.0 * J_q * pref.V_JT_corr * chiR[:_n_ch, _n_ch]
-        return _clamp(float(V_spin_mat.sum() + V_jt_val + V_cross_v.sum()))
+        Xi, Xc, Vjt = _vertex_blocks(J_q, chiR, pref.V_JT_corr)
+        return _clamp(float(Xi.sum() + Xc.sum() + Vjt))
 
     n_q = ref.n_q
     V_full = np.empty(n_q); V_spin = np.empty(n_q); V_jt = np.empty(n_q)
     V_noSQ = np.empty(n_q); chi_SQ = np.empty(n_q)
 
     for iq, q_u in enumerate(ref.unique_q):
-        rpa = solver._rpa_closure(M, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, q_u, pref.Gamma_M, J_A1g_diag, pref.V_JT_corr, (ev, ec), apply_diamagnetic, dHdQ)
-        J_q, det, M4, chi0 = rpa['J_q'], rpa['det'], rpa['M4'], rpa['chi0']
+        rpa = solver._rpa_closure(M, Q, Delta_vec, Quad67_vec, mu, g_t, g_J, q_u, pref.Gamma_M, pref.V_JT_corr, (ev, ec), apply_diamagnetic, dHdQ)
+        J_q = rpa['J_q']
         chi_SQ[iq] = rpa['chi_SQ']
 
         # ---- Full closure: χ_RPA = adj(M4)·χ₀ / det(M4) --------------------
-        chiR_full = qm._adjugate(M4) @ chi0 / det
+        chiR_full = _chi_rpa(rpa)
+        Xi, Xc, Vjt = _vertex_blocks(J_q, chiR_full, pref.V_JT_corr)
         V_full[iq] = _vertex_scalar(J_q, chiR_full)
-        V_spin[iq] = _clamp(float((-np.outer(J_q, J_q)
-                                    * chiR_full[:_n_ch, :_n_ch]).sum()))
-        V_jt[iq]   = _clamp(float(pref.V_JT_corr + pref.V_JT_corr ** 2 * chiR_full[_n_ch, _n_ch]))
+        V_spin[iq] = _clamp(float(Xi.sum()))
+        V_jt[iq]   = _clamp(float(Vjt))
 
         # ---- χ_SQ ≡ 0: zero the spin–Q blocks of χ₀, rebuild M4 -----------
-        chi0_mod = chi0.copy()
-        chi0_mod[:_n_ch, _n_ch] = 0.0
-        chi0_mod[_n_ch, :_n_ch] = 0.0
-        U_mod = np.diag([float(J_q[0]), float(J_q[1]), float(J_q[2]), float(pref.V_JT_corr)])
-        M4_mod = np.eye(_n_ch + 1) - chi0_mod @ U_mod
-        det_mod = float(np.linalg.det(M4_mod))
-        det_floor = max(qm._MATH_EPS, 1e-4 * float(np.linalg.norm(M4_mod)))
-        if abs(det_mod) < det_floor:
-            det_safe = (math.copysign(det_floor, det_mod)
-                        if det_mod != 0.0 else det_floor)
-        else:
-            det_safe = det_mod
-        chiR_mod = qm._adjugate(M4_mod) @ chi0_mod / det_safe
-        V_noSQ[iq] = _vertex_scalar(J_q, chiR_mod)
+        V_noSQ[iq] = _vertex_scalar(J_q, _chi_rpa_uncoupled(rpa, pref.V_JT_corr))
     return RPAVertices(V_full=V_full, V_spin=V_spin, V_jt=V_jt, V_noSQ=V_noSQ, chi_SQ=chi_SQ)
 
 def test_rpa_vertex(solver, target_doping: float, M_normal: np.ndarray, n_kspace_n: float, mu_n: float, M_sc: np.ndarray, Q_sc: float, Delta_vec: np.ndarray, Quad67_vec: np.ndarray, n_sc: float, mu_sc: float, g_t: float, g_J: float, 
@@ -5255,8 +5575,8 @@ def test_rpa_vertex(solver, target_doping: float, M_normal: np.ndarray, n_kspace
         'ab_rel_change': ab_rel_change,
         'ab_vals_A': ab_vals_A, 'ab_vals_B': ab_vals_B,
     }
-
-    # ====================== COMPARISON ======================
+    
+    # ---- COMPARISON ----
     _log("\n" + "=" * 78)
     _log("NORMAL vs SC  --  RPA vertex comparison")
     _log("=" * 78)
@@ -5282,137 +5602,120 @@ def test_rpa_vertex(solver, target_doping: float, M_normal: np.ndarray, n_kspace
 
 def test_vertex_assembly_vs_cache(solver, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67_vec: np.ndarray, n_kspace: float, mu: float, g_t: float, g_J: float, tol: float = 1e-8, verbose: bool = True) -> dict:
     """
-    Pin the test side to the SCF's pair-vertex assembly: the cache of compute_pairing_kernel_and_build_cache is compared with an independent re-assembly from the PUBLIC
-    building blocks, following the documented recipe step by step:
-        χ_RPA(q) = adj(M4)·χ₀/det(M4)  from _rpa_closure at Δ = 0, F67 = 0 on the cache's own spectrum (the kernel never sees the condensate);
-        X_cc'(q) = −J_c J_c' χ_cc',  V_jt(q) = V_JT_corr + V_JT_corr² χ_QQ  (Γ = U + U·χ_R·U),  X_c(q) = 2 J_c V_JT_corr χ_cQ;
-        V_pairs(g) = [Σ_cc' u_cc' u_cc' X_cc'(q_g),  V_jt(q_g),  Σ_c s_c s_c X_c(q_g)],   q_g = k_i − g·k_j,   s_c = √w_c(k) (FS doublet content), u_cc' = s_c s_c';
-        cap: |ΣV_pairs(g)| > V_cap is rescaled to V_cap for EVERY group element g separately;  proper symmetric copy (V + Vᵀ − diag) of the upper-triangle pair list;
-        sector kernel K_χ = (1/|G|) Σ_g χ(g) V(g);   V_irrep[a,b] = <φ_a|V_sec[χ]|φ_b> for a, b of the SAME sector (else exactly 0).
+    Pin the test side to the SCF's pair-vertex and sector-kernel assembly: the cache of compute_pairing_kernel_and_build_cache is compared with an independent re-assembly from the public building blocks,
+    following the documented recipe of the band-resolved FS kernel step by step (one FS row = a grid point AND a Kramers doublet):
+        χ_RPA(q) = adj(M4)·χ₀/det(M4), 10x10 in the basis [(τ_x, τ_y, τ_z)⊗(Γ6, Γ7a, Γ7b), Q], from _rpa_closure at Δ = 0, F67 = 0 on the cache's own spectrum (re-derived here and compared with `_rpa_vertex_tables`):
+            Ξ = −J_q χ_RPA[:9,:9] J_q (symmetrised),   Ξ_c = 2 V_JT_corr (J_q χ_RPA[:9,Q]),   V_jt = V_JT_corr + V_JT_corr² χ_RPA[Q,Q];   q_g = k_i − g·k_j (continuous action, folded, canonical |q_x|, |q_y|)
+        one-particle form factors from the two-column BdG eigenvector matrices u of the PARTICLE-block Kramers pairs (`_fs_doublets`: b-th smallest-|E| particle-like pair, hole block zeroed, renormalised; the T_Q image is the full-BZ state at k + (π,π), same band index):
+            M_c = u_{g j}† τ_c u_i (nine pseudospin channels τ_a⊗doublet),  M_Q = u_{g j}† ½(∂H/∂Q|_i + ∂H/∂Q|_{g j}) u_i / g_JT,   G_cd = ½ Tr[M_c† M_d],  g_JT = ½ Tr[M_Q† M_Q],  g_cx,c = Re ½ Tr[M_c† M_Q]
+            V_pairs(g) = [Σ_cd Ξ_cd G_cd,  g_JT V_jt,  Σ_c g_cx,c Ξ_c];   |ΣV_pairs(g)| > V_cap is rescaled to V_cap for EVERY group element g separately;  symmetric copy of the upper-triangle pair list
+        B1g gate c_B(k) = Σ_{c≠c'} ‖B_cc'‖₂ s_c s_c' / λ_max (Perron) from solver.B1g_op and the FS doublet content, V_sec = K_JT + c_B c_B' (K_spin + K_cross),  K_χ = (1/|G|) Σ_g χ(g) V(g)
+        sector eigenvalue λ_χ = top eigenvalue of √w V_χ √w;  V_irrep[a,b] = (S⁺ W S⁺)_ab (symmetrised) inside each sector, W = X†V_χ X, X = Φ·w, S = Φ†diag(w)Φ (rank-revealing pseudo-inverse), odd rows zeroed when the FS closure check failed
+    Also checks COVERAGE (every sector with an active channel has a finite λ) and that V_irrep is exactly block-diagonal in the sectors.
     """
     M = np.atleast_1d(np.asarray(M, dtype=float))
-    n_ch = qm._N_CHANNELS
+    n_s, n_dbl, n_part = qm._N_SPIN_CHANNELS, qm._N_CHANNELS, 3                                              # 9 spin channels, 3 doublets, 3 vertex parts [spin, JT, cross]
     vp = _scf_vertex_params(solver, target_doping, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
     cache = _build_vertex_cache(solver, target_doping, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
-    fs_pts, fs_idx, fs_w = np.asarray(cache['fs_pts'], dtype=float), cache['fs_idx'], np.asarray(cache['fs_weights'], dtype=float)
-    N_fs = len(fs_pts)
-    if N_fs == 0:
+    fs_pts, fs_idx, fs_w, band = np.asarray(cache['fs_pts'], dtype=float), np.asarray(cache['fs_idx'], dtype=np.int64), np.asarray(cache['fs_weights'], dtype=float), np.asarray(cache['fs_band_idx'], dtype=np.int64)
+    N = len(fs_pts)
+    if N == 0:
         if verbose:
             _log("[vertex-assembly] empty FS sample -> nothing to compare")
         return {'verdict': 'INVALID'}
-    sector_mode = (cache.get('sector_lambda') is not None)
-    ops = list(qm._G_OPS)
-    n_ops = len(ops)
-
+    ops, n_ops = list(qm._G_OPS), len(qm._G_OPS)
+    members = [qm._SECTOR_MEMBERS[k] for k in ops]
     E_k = solver._get_chi0_norm_cache(M, Q, mu, g_t, g_J, solver._get_vbdg())
-    dHdQ = solver._calc_dHdQ(M, Q, np.zeros(qm._N_DELTA, dtype=complex), mu, g_t, g_J)
-    # canonical transfers of every (group element, pair) — independent re-implementation of the bucketing rule
-    i_idx, j_idx = np.triu_indices(N_fs)
-    def canon(q_raw):
-        return np.abs(np.rint(((q_raw + np.pi) % (2.0 * np.pi) - np.pi) * qm._Q_UNIQUE_SCALE)).astype(np.int64)
-    if sector_mode:
-        keys = []
-        for op in ops:
-            gx, gy = qm._g_apply(op, fs_pts[:, 0], fs_pts[:, 1])
-            keys.append(canon(np.column_stack((fs_pts[i_idx, 0] - gx[j_idx], fs_pts[i_idx, 1] - gy[j_idx]))))
-        u_int, inv_all = np.unique(np.concatenate(keys, axis=0), axis=0, return_inverse=True)
-        inv_all = np.asarray(inv_all).reshape(n_ops, len(i_idx))
-        uq = (u_int.astype(np.float64) / qm._Q_UNIQUE_SCALE + np.pi) % (2.0 * np.pi) - np.pi
-        same_q = bool(np.array_equal(i_idx, cache['i_idx']) and np.array_equal(j_idx, cache['j_idx']) and uq.shape == cache['unique_q'].shape and np.allclose(uq, cache['unique_q']))
-    else:
-        i0, j0, uq, inv0 = qm._unique_q_pairs(fs_pts)
-        inv_all = inv0[None, :]
-        ops = [(1, 1, 1)]
-        n_ops = 1
-        same_q = bool(np.array_equal(i0, cache['i_idx']) and np.array_equal(j0, cache['j_idx']) and np.allclose(uq, cache['unique_q']))
-        i_idx, j_idx = i0, j0
-    
-    Xi, Xc, Vjt = np.empty((len(uq), n_ch, n_ch)), np.empty((len(uq), n_ch)), np.empty(len(uq))
+    dHdQ = solver._calc_dHdQ(M, Q, np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J)
+    doublet, part_ok = _fs_doublets(E_k)
+    spin_ops = _tau_ops(solver)
+    i_idx, j_idx, uq, inv_all = _g_pair_table(fs_pts)
+    same_q = bool(np.array_equal(i_idx, cache['i_idx']) and np.array_equal(j_idx, cache['j_idx']) and uq.shape == cache['unique_q'].shape and np.allclose(uq, cache['unique_q']))
+    # RPA tables, re-derived here and compared with the model's table builder
+    Xi, Xc, Vjt = np.empty((len(uq), n_s, n_s)), np.empty((len(uq), n_s)), np.empty(len(uq))
     for iu, q_u in enumerate(uq):
-        rpa = solver._rpa_closure(M, Q, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J, q_u, vp['Gamma_M'], vp['J_A1g_diag'], vp['V_JT_corr'], E_k, False, dHdQ)
-        J_q, det, M4 = rpa['J_q'], rpa['det'], rpa['M4']
-        chiR = qm._adjugate(M4) @ rpa['chi0'] / det
-        Xi[iu] = -np.outer(J_q, J_q) * chiR[:n_ch, :n_ch]
-        Xc[iu] = 2.0 * J_q * vp['V_JT_corr'] * chiR[:n_ch, n_ch]
-        Vjt[iu] = vp['V_JT_corr'] + vp['V_JT_corr'] ** 2 * chiR[n_ch, n_ch]
-    s_c = np.sqrt(np.clip(solver._fs_channel_weights(fs_idx, E_k), 0.0, None))
-    u = s_c[:, :, None] * s_c[:, None, :]
-    V_g = np.empty((n_ops, 3, len(i_idx)))
+        rpa = solver._rpa_closure(M, Q, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J, q_u, vp['Gamma_M'], vp['V_JT_corr'], E_k, False, dHdQ)
+        Xi[iu], Xc[iu], Vjt[iu] = _vertex_blocks(rpa['J_q'], _chi_rpa(rpa), vp['V_JT_corr'])
+    Xi_m, Xc_m, Vjt_m = solver._rpa_vertex_tables(uq, M, Q, mu, g_t, g_J, vp['Gamma_M'], vp['V_JT_corr'], E_k, dHdQ)
+    s_Xi = max(float(np.max(np.abs(Xi))), 1e-30)
+    rel_tab = max(float(np.max(np.abs(Xi - Xi_m))) / s_Xi, float(np.max(np.abs(Xc - Xc_m))) / max(float(np.max(np.abs(Xc))), s_Xi), float(np.max(np.abs(Vjt - Vjt_m))) / max(float(np.max(np.abs(Vjt))), 1e-30))      # Ξ_c is a B1g–spin cross term: ≡ 0 (round-off) at Q = 0, so it is compared on the scale of Ξ
+    # B1g gate (Perron), documented formula
+    A_b = np.zeros((n_dbl, n_dbl))
+    for c in range(n_dbl):
+        for d in range(c + 1, n_dbl):
+            A_b[c, d] = A_b[d, c] = np.linalg.norm(solver.B1g_op[np.ix_(qm._CHANNEL_ORB_IDX[c], qm._CHANNEL_ORB_IDX[d])], 2)
+    lam_b = float(np.max(np.linalg.eigvalsh(A_b)))
+    s_c = np.sqrt(np.clip(solver._fs_channel_weights(fs_idx, E_k, band), 0.0, None))
+    c_B = np.einsum('nc,cd,nd->n', s_c, A_b, s_c) / lam_b if lam_b > qm._MATH_EPS else np.zeros(N)
+    cBcB = c_B[:, None] * c_B[None, :]
+    # pair vertices per group element
+    u_fs = doublet(fs_idx, band)
+    u_img, idx_img = _g_images(fs_idx, band, doublet)
+    V_cap, ar = vp['V_cap'], np.arange(N)
+    K_sec = np.zeros((n_ops, n_part, N, N))
+    A_id = None
     for gi in range(n_ops):
-        V_g[gi] = np.stack([np.einsum('pcd,pcd,pcd->p', u[i_idx], u[j_idx], Xi[inv_all[gi]], optimize=True), Vjt[inv_all[gi]],
-                            np.einsum('pc,pc,pc->p', s_c[i_idx], s_c[j_idx], Xc[inv_all[gi]], optimize=True)])
-        V_sum = V_g[gi].sum(axis=0)
-        over = np.abs(V_sum) > vp['V_cap']
-        if np.any(over):
-            V_g[gi][:, over] *= vp['V_cap'] / np.abs(V_sum[over])
-    def sym_fill(vals):                          # upper triangle (incl. diagonal) -> full symmetric matrix, EXPLICIT copy of the triangle
-        A = np.zeros(vals.shape[:-1] + (N_fs, N_fs))
-        A[..., i_idx, j_idx] = vals
-        A[..., j_idx, i_idx] = vals
-        return A
-    Phi = qm._pairing_basis_matrix(fs_pts[:, 0], fs_pts[:, 1])
-    c_B = np.abs(Phi[:, qm._IR_D]) / max(float(np.max(np.abs(Phi[:, qm._IR_D]))), 1e-12)
-    gate = c_B[:, None] * c_B[None, :]
-    weighted = lambda Vch: Vch[1] + gate * (Vch[0] + Vch[2])
-    # identity-element gated kernel: re-assembled reference vs the cache's cached diagonal
-    V_w_ref = weighted(sym_fill(V_g[0]))
-    V_self_diag_ref = V_w_ref.diagonal()
-    V_self_diag = np.asarray(cache['V_self_diag'], dtype=float)
-    scale = max(float(np.max(np.abs(V_self_diag))), 1e-30)
-    rel_W = float(np.max(np.abs(V_self_diag_ref - V_self_diag))) / scale
-    names = qm._IRREP_NAMES
-    sec_of = (lambda a: qm._IRREP_CHAR[names[a]]) if sector_mode else (lambda a: None)
-    V_sec_ref, lam_ref = {}, {}
+        V_g = _pair_vertex_rows(solver, (Xi, Xc, Vjt), V_cap, spin_ops, u_fs, u_img[gi], dHdQ, fs_idx, idx_img[gi], inv_all[gi], i_idx, j_idx)
+        A = np.zeros((n_part, N, N))
+        A[:, i_idx, j_idx] = V_g
+        A = A + A.transpose(0, 2, 1)
+        A[:, ar, ar] *= 0.5
+        if gi == 0:
+            A_id = A
+        K_sec += (qm._G_CHI[:, gi] / n_ops)[:, None, None, None] * A[None]
+    V_sec = K_sec[:, 1] + cBcB[None] * (K_sec[:, 0] + K_sec[:, 2])
+    Phi = np.asarray(qm._pairing_basis_matrix(fs_pts[:, 0], fs_pts[:, 1]))
     sw = np.sqrt(fs_w)
-    for si, sec in enumerate(qm._G_OPS if sector_mode else [None]):
-        if sec is None:
-            V_sec_ref[None] = V_w_ref
-            continue
-        coef = np.array([qm._G_CHI[si, gi] for gi in range(n_ops)]) / n_ops
-        V_sec_ref[sec] = weighted(sym_fill(np.tensordot(coef, V_g, axes=(0, 0))))
-        lam_ref[sec] = float(np.linalg.eigvalsh(sw[:, None] * V_sec_ref[sec] * sw[None, :])[-1])
+    lam_ref = np.full(n_ops, np.nan)
     V_irr_ref = np.zeros((qm._N_IRREP, qm._N_IRREP))
-    for a in range(qm._N_IRREP):
-        for b in range(qm._N_IRREP):
-            if sec_of(a) == sec_of(b):
-                V_irr_ref[a, b] = float(np.clip(qm._wave_project(V_sec_ref[sec_of(a)], Phi[:, a], Phi[:, b], fs_w), -vp['V_cap'], vp['V_cap']))
-    V_irr_cache = np.asarray(cache['V_irrep'], dtype=float)
-    odd = [i for i, n in enumerate(names) if qm._IRREP_PARITY[n] < 0]
-    comp = np.ones((qm._N_IRREP, qm._N_IRREP), dtype=bool)
+    for si in range(n_ops):
+        cols = np.asarray(members[si], dtype=int)
+        if len(cols) == 0:
+            continue
+        Ks = sw[:, None] * V_sec[si] * sw[None, :]
+        lam_ref[si] = float(np.linalg.eigvalsh(0.5 * (Ks + Ks.T))[-1])
+        X = Phi[:, cols] * fs_w[:, None]
+        S_pinv, _, _, rank, _ = qm._gram_factors(Phi[:, cols].T @ X)
+        if rank > 0:
+            C = S_pinv @ (X.T @ V_sec[si] @ X) @ S_pinv
+            V_irr_ref[np.ix_(cols, cols)] = 0.5 * (C + C.T)
+    names = qm._IRREP_NAMES
     if not bool(cache['odd_channels_ok']):
-        comp[odd, :] = False; comp[:, odd] = False
-    rel_I = float(np.max(np.abs(V_irr_ref - V_irr_cache)[comp])) / max(float(np.max(np.abs(V_irr_cache[comp]))), 1e-30)
-    block_ok = True
-    rel_L = 0.0
-    if sector_mode:
-        for a in range(qm._N_IRREP):
-            for b in range(qm._N_IRREP):
-                if sec_of(a) != sec_of(b) and V_irr_cache[a, b] != 0.0:
-                    block_ok = False
-        for si, sec in enumerate(qm._G_OPS):
-            rel_L = max(rel_L, abs(lam_ref[sec] - float(cache['sector_lambda'][si])) / max(abs(lam_ref[sec]), 1e-12))
-    nan_free = (not sector_mode) or (not bool(np.any(np.isnan(cache['sector_lambda']))))
-    ok = same_q and rel_W < tol and rel_I < tol and block_ok and rel_L < tol and nan_free
+        for i_odd in [i for i, n in enumerate(names) if qm._IRREP_PARITY[n] < 0]:
+            V_irr_ref[i_odd, :] = 0.0
+            V_irr_ref[:, i_odd] = 0.0
+    V_self_ref = (A_id[1] + cBcB * (A_id[0] + A_id[2])).diagonal()
+    V_self = np.asarray(cache['V_self_diag'], dtype=float)
+    rel_W = float(np.max(np.abs(V_self_ref - V_self))) / max(float(np.max(np.abs(V_self))), 1e-30)
+    V_irr_cache = np.asarray(cache['V_irrep'], dtype=float)
+    rel_I = float(np.max(np.abs(V_irr_ref - V_irr_cache))) / max(float(np.max(np.abs(V_irr_cache))), 1e-30)
+    sec_of = lambda a: _IRREP_CHAR[names[a]]
+    block_ok = not any(sec_of(a) != sec_of(b) and V_irr_cache[a, b] != 0.0 for a in range(qm._N_IRREP) for b in range(qm._N_IRREP))
+    lam_main = np.asarray(cache['sector_lambda'], dtype=float)
+    has = np.array([bool(m) for m in members])
+    cover_ok = bool(np.all(np.isfinite(lam_main[has])))
+    rel_L = float(np.nanmax(np.abs(lam_ref[has] - lam_main[has]))) / max(float(np.nanmax(np.abs(lam_ref[has]))), 1e-30) if cover_ok else float('inf')
+    ok = same_q and rel_tab < tol and rel_W < tol and rel_I < tol and block_ok and cover_ok and rel_L < tol
     if verbose:
         _log("=" * 78)
-        _log(f"  Pair-vertex assembly vs SCF cache   (N_fs={N_fs}, n_q={len(uq)}, Q={Q:+.4f}, J_eff={vp['J_eff']:.5f}, V_cap={vp['V_cap']:.4f}, mode={'sector' if sector_mode else 'identity'})")
+        _log(f"  Pair vertex + G-sector kernel: independent re-assembly vs SCF cache   (N_fs = {N} (grid point, doublet) rows, n_q = {len(uq)}, Q = {Q:+.4f}, |M| = {float(np.linalg.norm(M)):.4f}, V_cap = {V_cap:.4f})")
         _log("=" * 78)
-        _log(f"  unique-q bookkeeping identical to the cache: {same_q}")
-        _log(f"  max|V_self_diag(re-assembled) − V_self_diag(cache)| / max|V_self_diag| = {rel_W:.2e}   (tol {tol:.0e})   [identity-element gated kernel diagonal]")
-        _log(f"  max|V_irrep(re-assembled)    − V_irrep(cache)|    / max|V_irrep|    = {rel_I:.2e}   [{'sector-resolved' if sector_mode else 'identity kernel'}, all {qm._N_IRREP}×{qm._N_IRREP} entries]")
-        if sector_mode:
-            _log(f"  V_irrep exactly block-diagonal in the G-sectors: {block_ok};   sector_lambda free of NaN (every sector processed): {nan_free};   max rel.diff of the 8 sector top eigenvalues = {rel_L:.2e}")
-        _log(f"  diag V_irrep = {np.array2string(np.diag(V_irr_cache), precision=4)}  ({','.join(names)})")
-        _log(f"  odd-channel FS closure OK (cache flag): {bool(cache['odd_channels_ok'])}   (inv={cache.get('fs_closed_inv')}, mx={cache.get('fs_closed_mx')}, my={cache.get('fs_closed_my')}, w_sym={cache.get('fs_weight_sym_ok')}, w_asym={cache.get('fs_weight_asym', float('nan')):.2e})")
-        _log(f"  {'✓ PASS' if ok else '❌ FAIL'}: the re-assembly {'reproduces' if ok else 'does NOT reproduce'} the SCF pair vertex")
+        _log(f"  unique-q bookkeeping identical to the cache: {same_q};   RPA tables (re-derived vs _rpa_vertex_tables): max rel. diff {rel_tab:.2e};   k-points with exact particle/hole split: {int(np.sum(part_ok))}/{len(part_ok)}")
+        _log(f"  max|V_self_diag(re-assembled) − cache| / max = {rel_W:.2e}   max|V_irrep(re-assembled) − cache| / max = {rel_I:.2e}   (tol {tol:.0e})")
+        _log(f"  {'sector (T_Q, mx, my)':<24s} {'channels':<14s} {'lambda_top(cache)':>18s} {'lambda_top(ref)':>16s}")
+        for si, key in enumerate(ops):
+            if members[si]:
+                _log(f"  {str(key):<24s} {','.join(names[i] for i in members[si]):<14s} {lam_main[si]:>18.6f} {lam_ref[si]:>16.6f}   {'' if np.isfinite(lam_main[si]) else '<<<< NOT COMPUTED in the cache'}")
+        _log(f"  V_irrep exactly block-diagonal in the G-sectors: {block_ok};   coverage (every sector with an active channel has a finite lambda): {cover_ok};   max rel. |λ(ref) − cache| = {rel_L:.2e}")
+        _log(f"  odd-channel FS closure OK (cache flag): {bool(cache['odd_channels_ok'])}   (inv={cache.get('fs_closed_inv')}, mx={cache.get('fs_closed_mx')}, my={cache.get('fs_closed_my')})")
+        _log(f"  {'✓ PASS' if ok else '❌ FAIL'}: the re-assembly {'reproduces' if ok else 'does NOT reproduce'} the SCF pair vertex and sector kernels")
         _log("=" * 78)
-    return {'verdict': 'PASS' if ok else 'FAIL', 'rel_V_self_diag': rel_W, 'rel_V_irrep': rel_I, 'rel_lambda_sector': rel_L, 'same_q': same_q, 'block_diagonal': block_ok, 'nan_free': nan_free,
-            'V_irrep_main': V_irr_cache}
+    return {'verdict': 'PASS' if ok else 'FAIL', 'rel_V_self_diag': rel_W, 'rel_V_irrep': rel_I, 'rel_lambda_sector': rel_L, 'rel_tables': rel_tab, 'same_q': same_q, 'block_diagonal': block_ok, 'coverage': cover_ok, 'V_irrep_main': V_irr_cache}
 
 
 def test_channel_registry_selfcheck() -> None:
     """
-    The channel registry must agree with the lattice: (T_Q, mx, my) are MEASURED from every form factor (qm._IRREP_CHAR) and compared with the labels (`kind`, `parity`):
+    The channel registry must agree with the lattice: (T_Q, mx, my) are MEASURED from every form factor (_IRREP_CHAR) and compared with the labels (`kind`, `parity`):
     a bond joining sites of the same sublattice is T_Q-even — including the ODD-in-k bonds sin 2kx, sin 2ky (sin 2(kx+π) = sin 2kx); NN (A↔B) bonds are T_Q-odd.
     Also checks the D4h label of every active form factor against the character table of this file (g = sin kx sin ky must be B2g; (px,py), (px2,py2) must span Eu).
     """
@@ -5421,7 +5724,7 @@ def test_channel_registry_selfcheck() -> None:
         ok = False
         _log(f"  ❌ FAIL: duplicate pairing channel names: {qm._IRREP_NAMES}")
     for c in qm._PAIR_CHANNELS:
-        t, mx, my = qm._IRREP_CHAR[c.name]
+        t, mx, my = _IRREP_CHAR[c.name]
         if mx * my != c.parity:
             ok = False
             _log(f"  ❌ FAIL: channel '{c.name}': declared parity {c.parity} != measured mx*my = {mx * my}")
@@ -5441,10 +5744,10 @@ def test_channel_registry_selfcheck() -> None:
 
     _log("  channel  kind       D4h   parity  T_Q   mx   my   sector")
     for c in qm._PAIR_CHANNELS:
-        t, mx, my = qm._IRREP_CHAR[c.name]
+        t, mx, my = _IRREP_CHAR[c.name]
         good = (mx * my == c.parity) and (t == (-1 if c.kind == 'nn_AB' else +1))
         ok &= good
-        _log(f"  {c.name:<8s} {c.kind:<10s} {c.d4h:<5s} {c.parity:>+5d}  {t:>+4d} {mx:>+4d} {my:>+4d}   {qm._sector_label((t, mx, my))}  {'✓' if good else '❌'}")
+        _log(f"  {c.name:<8s} {c.kind:<10s} {c.d4h:<5s} {c.parity:>+5d}  {t:>+4d} {mx:>+4d} {my:>+4d}   {_sector_label((t, mx, my))}  {'✓' if good else '❌'}")
     ops = _d4h_group()
     ch4 = [_d4h_characters(M) for M in ops]
     rng = np.random.default_rng(3)
@@ -5481,106 +5784,12 @@ def test_channel_registry_selfcheck() -> None:
     _log(f"  {'✓ PASS' if ok else '❌ FAIL'}: registry consistent with the lattice and the D4h character table")
 
 
-def test_sector_kernel_vs_cache(solver, target_doping: float, M: np.ndarray, Q: float, Quad67_vec: np.ndarray, n_kspace: float, mu: float, g_t: float, g_J: float, Delta_vec: np.ndarray, tol: float = 1e-8, verbose: bool = True) -> dict:
-    """
-    Independent re-assembly of the exact G = {E, T_Q} x D2h sector kernels that compute_pairing_kernel_and_build_cache builds, compared with its cache:
-        q_g(i,j) = k_i - g.k_j                      (continuous action, folded, canonical |q_x|,|q_y|)
-        K_sec[chi, ch] = (1/|G|) sum_g chi(g) A_g^ch  (A_g: symmetric (spin, JT, cross) pair matrices at q_g, V_cap clamp per pair)
-        V_sec[chi]     = K_sec[chi, JT] + c_B c_B' (K_sec[chi, spin] + K_sec[chi, cross])
-        lambda_chi     = top eigenvalue of sqrt(w) V_sec[chi] sqrt(w);   V_irrep[a,b] = <phi_a | V_sec[chi] | phi_b>_w  for a, b inside the SAME sector chi.
-    The RPA tables come from solver._rpa_closure; only the sector assembly is re-implemented, which is exactly the part where a
-    loop/return mix-up would silently leave sectors undiagonalised.  Also checks COVERAGE: every sector that contains an active channel must have a finite lambda.
-    """
-    M = np.atleast_1d(np.asarray(M, dtype=float)); n_ch = qm._N_CHANNELS
-    vp = _scf_vertex_params(solver, target_doping, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
-    cache = _build_vertex_cache(solver, target_doping, M, Q, Delta_vec, Quad67_vec, n_kspace, mu, g_t, g_J)
-    fs_pts, fs_idx, fs_w = np.asarray(cache['fs_pts'], dtype=float), cache['fs_idx'], np.asarray(cache['fs_weights'], dtype=float)
-    N = len(fs_pts)
-    if N == 0:
-        if verbose:
-            _log("[sector-kernel] empty FS sample -> nothing to compare")
-        return {'verdict': 'INVALID'}
-    ops, n_ops = qm._G_OPS, len(qm._G_OPS)
-    members = [qm._SECTOR_MEMBERS[k] for k in ops]
-    iu, ju = np.triu_indices(N)
-    keys = []
-    for op in ops:
-        gx, gy = qm._g_apply(op, fs_pts[:, 0], fs_pts[:, 1])
-        qf = (np.column_stack((fs_pts[iu, 0] - gx[ju], fs_pts[iu, 1] - gy[ju])) + np.pi) % (2.0 * np.pi) - np.pi
-        keys.append(np.abs(np.rint(qf * qm._Q_UNIQUE_SCALE)).astype(np.int64))
-    u_int, inv_all = np.unique(np.concatenate(keys, axis=0), axis=0, return_inverse=True)
-    inv_all = np.asarray(inv_all).reshape(n_ops, len(iu))
-    uq = (u_int.astype(np.float64) / qm._Q_UNIQUE_SCALE + np.pi) % (2.0 * np.pi) - np.pi
-    E_k = solver._get_chi0_norm_cache(M, Q, mu, g_t, g_J, solver._get_vbdg())
-    dHdQ = solver._calc_dHdQ(M, Q, np.zeros(qm._N_DELTA, dtype=complex), mu, g_t, g_J)
-
-    Xi, Xc, Vjt = np.empty((len(uq), n_ch, n_ch)), np.empty((len(uq), n_ch)), np.empty(len(uq))
-    for k, q_u in enumerate(uq):
-        rpa = solver._rpa_closure(M, Q, np.zeros(qm._N_DELTA, dtype=complex), np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J, q_u, vp['Gamma_M'], vp['J_A1g_diag'], vp['V_JT_corr'], E_k, False, dHdQ)
-        chiR = qm._adjugate(rpa['M4']) @ rpa['chi0'] / rpa['det']
-        Xi[k] = -np.outer(rpa['J_q'], rpa['J_q']) * chiR[:n_ch, :n_ch]
-        Xc[k] = 2.0 * rpa['J_q'] * vp['V_JT_corr'] * chiR[:n_ch, n_ch]
-        Vjt[k] = vp['V_JT_corr'] + vp['V_JT_corr'] ** 2 * chiR[n_ch, n_ch]
-    s = np.sqrt(np.clip(solver._fs_channel_weights(fs_idx, E_k), 0.0, None)); u = s[:, :, None] * s[:, None, :]
-    Phi = np.asarray(qm._pairing_basis_matrix(fs_pts[:, 0], fs_pts[:, 1]))
-    c_B = np.abs(Phi[:, qm._IR_D]) / max(float(np.max(np.abs(Phi[:, qm._IR_D]))), 1e-12)
-    cBcB = c_B[:, None] * c_B[None, :]
-    V_cap, ar = vp['V_cap'], np.arange(N)
-    K_sec = np.zeros((n_ops, n_ch, N, N))
-    for gi in range(n_ops):
-        ig = inv_all[gi]
-        Vp = np.stack([np.einsum('pcd,pcd,pcd->p', u[iu], u[ju], Xi[ig], optimize=True), Vjt[ig], np.einsum('pc,pc,pc->p', s[iu], s[ju], Xc[ig], optimize=True)])
-        over = np.abs(Vp.sum(axis=0)) > V_cap
-        if np.any(over):
-            Vp[:, over] *= V_cap / np.abs(Vp.sum(axis=0)[over])
-        A = np.zeros((n_ch, N, N)); A[:, iu, ju] = Vp; A = A + A.transpose(0, 2, 1); A[:, ar, ar] *= 0.5
-        K_sec += (qm._G_CHI[:, gi] / n_ops)[:, None, None, None] * A[None]
-    V_sec = K_sec[:, 1] + cBcB[None] * (K_sec[:, 0] + K_sec[:, 2])
-    sw = np.sqrt(fs_w)
-    lam_ref = np.full(n_ops, np.nan); V_irr_ref = np.zeros((qm._N_IRREP, qm._N_IRREP))
-    for si in range(n_ops):
-        Ks = sw[:, None] * V_sec[si] * sw[None, :]
-        lam_ref[si] = float(np.linalg.eigvalsh(0.5 * (Ks + Ks.T))[-1])
-        for a in members[si]:
-            for b in members[si]:
-                if b >= a:
-                    V_irr_ref[a, b] = V_irr_ref[b, a] = float(np.clip(qm._wave_project(V_sec[si], Phi[:, a], Phi[:, b], fs_w), -V_cap, V_cap))
-    # The cache reports the FS-closure status directly; the reference zeroes the odd rows only when the closure check failed.
-    if not bool(cache['odd_channels_ok']):
-        for i_odd in [i for i, n in enumerate(qm._IRREP_NAMES) if qm._IRREP_PARITY[n] < 0]:
-            V_irr_ref[i_odd, :] = 0.0; V_irr_ref[:, i_odd] = 0.0
-    lam_main = np.asarray(cache['sector_lambda'], dtype=float)
-    has = np.array([bool(m) for m in members])
-    cover_ok = bool(np.all(np.isfinite(lam_main[has])))
-    scale_l = max(float(np.nanmax(np.abs(lam_ref[has]))), 1e-30)
-    rel_lam = float(np.nanmax(np.abs(lam_ref[has] - lam_main[has]))) / scale_l if cover_ok else float('inf')
-    V_irr_main = np.asarray(cache['V_irrep'], dtype=float)
-    rel_V = float(np.max(np.abs(V_irr_ref - V_irr_main))) / max(float(np.max(np.abs(V_irr_ref))), 1e-30)
-    ok = cover_ok and rel_lam < tol and rel_V < tol
-    if verbose:
-        _log("=" * 78)
-        _log(f"  G-sector kernel: independent re-assembly vs SCF cache   (N_fs={N}, n_q(all 8 images)={len(uq)}, Q={Q:+.4f}, |M|={float(np.linalg.norm(M)):.4f})")
-        _log("=" * 78)
-        _log(f"  {'sector (T_Q, mx, my)':<24s} {'channels':<14s} {'lambda_top(cache)':>18s} {'lambda_top(ref)':>16s}")
-        for si, key in enumerate(ops):
-            if members[si]:
-                _log(f"  {str(key):<24s} {','.join(qm._IRREP_NAMES[i] for i in members[si]):<14s} {lam_main[si]:>18.6f} {lam_ref[si]:>16.6f}   {'' if np.isfinite(lam_main[si]) else '<<<< NOT COMPUTED in the cache'}")
-        _log(f"  coverage (every sector with an active channel has a finite lambda): {cover_ok}")
-        _log(f"  odd-channel FS closure (cache flag odd_channels_ok = {bool(cache['odd_channels_ok'])}): "
-             f"inv={cache.get('fs_closed_inv')}, mx={cache.get('fs_closed_mx')}, my={cache.get('fs_closed_my')}, "
-             f"w_sym={cache.get('fs_weight_sym_ok')}, w_asym={cache.get('fs_weight_asym', float('nan')):.2e}")
-        _log(f"  max rel. |lambda_top(ref) - cache| = {rel_lam:.2e}     max rel. |V_irrep(ref) - cache| = {rel_V:.2e}     (tol {tol:.0e})")
-        _log(f"  {'✓ PASS' if ok else '❌ FAIL'}: the sector kernels {'reproduce' if ok else 'do NOT reproduce'} the SCF cache")
-        _log("=" * 78)
-    return {'verdict': 'PASS' if ok else 'FAIL', 'coverage': cover_ok, 'rel_lambda': rel_lam, 'rel_V_irrep': rel_V}
-
-
 def test_sector_kernel_algebra(nk: int = 12, verbose: bool = True) -> None:
     """
     Pure algebra of the group-averaged kernels on a toy problem (no solver): a G-CLOSED sample (the full nk×nk grid) and a toy V(|qx|,|qy|) peaked at (π,π).
       (a) K_χ = (1/|G|) Σ_g χ(g) V(k_i, g·k_j) commutes with every group permutation and maps the χ-subspace into itself (other sectors annihilated);
       (b) the transfers q = k_i − g·k_j of all 8 group images collapse onto ≤ (nk/2+1)² canonical q-values — the RPA cost does not grow 8-fold;
-      (c) the symmetric copy of an upper-triangle list keeps the off-diagonals; the legacy 0.5·(V+Vᵀ) halves every one of them;
+      (c) the symmetric copy of an upper-triangle list keeps every off-diagonal element (and the diagonal once);
       (d) a T_Q-even and a T_Q-odd Ag function are orthogonal on the full BZ but NOT on the diamond (why the decomposition must be sector-resolved).
     """
     step = 2.0 * np.pi / nk
@@ -5633,11 +5842,9 @@ def test_sector_kernel_algebra(nk: int = 12, verbose: bool = True) -> None:
     vals = np.arange(1.0, 1.0 + len(it))
     A = np.zeros((Nt, Nt)); A[it, jt] = vals
     proper = A + A.T; proper[np.arange(Nt), np.arange(Nt)] *= 0.5
-    legacy = 0.5 * (A + A.T)
     off = it != jt
     fill_ok = bool(np.allclose(proper[it[off], jt[off]], vals[off]) and np.allclose(proper, proper.T) and np.allclose(np.diag(proper), np.diag(A)))
-    halved = bool(np.allclose(legacy[it[off], jt[off]], 0.5 * vals[off]))
-    ok &= fill_ok and halved
+    ok &= fill_ok
     diamond = np.abs(pts[:, 0]) + np.abs(pts[:, 1]) < np.pi
     f_even, f_odd = np.cos(pts[:, 0]) * np.cos(pts[:, 1]), np.cos(pts[:, 0]) + np.cos(pts[:, 1])
     ov = float(np.sum((f_even * f_odd)[diamond]) / np.sqrt(np.sum(f_even[diamond] ** 2) * np.sum(f_odd[diamond] ** 2)))
@@ -5646,7 +5853,7 @@ def test_sector_kernel_algebra(nk: int = 12, verbose: bool = True) -> None:
     _log(f"  G-closed toy sample: N={N}, |G|={len(ops)}")
     _log(f"  (a) max‖P_g K_χ P_gᵀ − K_χ‖ = {max_comm:.1e};   max‖K_χ·proj_χ'(v)‖ (χ≠χ') = {max_cross:.1e}")
     _log(f"  (b) distinct canonical transfers over the 8 group images: {n_uq} ≤ (nk/2+1)² = {n_bound}   (identity element alone: {n_uq_E})")
-    _log(f"  (c) symmetric copy keeps the off-diagonals: {fill_ok};   legacy 0.5·(V+Vᵀ) halves them: {halved}")
+    _log(f"  (c) symmetric copy keeps the off-diagonals: {fill_ok}")
     _log(f"  (d) overlap of a T_Q-even and a T_Q-odd Ag function: full BZ {ov_full:+.1e}, diamond only {ov:+.3f}")
     _log(f"  {'✓ PASS' if ok else '❌ FAIL'}")
 
@@ -5882,12 +6089,25 @@ def _chk_hessian_logic() -> int:
     st2 = qm._mixed_amplitude_stability(np.array([[8.0, 0.0], [0.0, 0.0]]), np.zeros(2), np.array([0.0, 1.0]), 1e-3)       # F = (x²+y²−1)² at (1, 0): Mexican-hat zero mode along the circle
     bad += not _chk("global-phase zero mode is projected out (not mistaken for a saddle)", st2['min_eig'] > 1.0, f"min eig after projection {st2['min_eig']:+.3f}, gauge curvature {st2['gauge_curvature']:+.1e}")
     res_ok = {'converged': True, 'past_qcp': False}
-    base = {'eigenvalues': np.ones(5), 'newton_step5': np.zeros(5), 'step_tol5': np.ones(5)}
+    base = {'hessian5': np.eye(5), 'eigenvalues': np.ones(5), 'newton_step5': np.zeros(5), 'step_tol5': np.ones(5)}
     v_mixed = qm._hessian_reliability(res_ok, {**base, 'min_active_channel_curvature': 2.0, 'full_amp_min_eig': -2.0})
     v_chan = qm._hessian_reliability(res_ok, {**base, 'min_active_channel_curvature': -2.0, 'worst_channel_name': 'd7a'})
-    grad = {**base, 'newton_step5': np.array([0, 0, 0, 0.5, 0.0]), 'step_tol5': np.full(5, 1e-3)}
+    grad = {**base, 'grad5': np.array([0, 0, 0, 0.5, 0.0]), 'step_tol5': np.full(5, 1e-3)}                      # Hessian = 1: predicted Newton step −g (the constrained step needs grad5)
     v_grad, v_frz = qm._hessian_reliability(res_ok, grad), qm._hessian_reliability(res_ok, grad, frozen=('Q',))
     v_good = qm._hessian_reliability(res_ok, {**base, 'min_active_channel_curvature': 2.0, 'full_amp_min_eig': 0.5, 'full_amp_newton_step_max': 1e-6, 'full_amp_step_tol': 1e-3})
+    good = {**base, 'min_active_channel_curvature': 2.0, 'full_amp_min_eig': 0.5, 'full_amp_newton_step_max': 1e-6, 'full_amp_step_tol': 1e-3}
+    kf = {'well_defined': True, 'min_eig_full': 0.5, 'partial': True, 'coverage': 'relaxed 2 of 66 Δ'}
+    v_f0 = qm._hessian_reliability(res_ok, good, require_full_relax=True)
+    v_f1 = qm._hessian_reliability(res_ok, good, k_full={**kf, 'min_eig_full': -1.0}, require_full_relax=True)
+    v_f2 = qm._hessian_reliability(res_ok, {**good, 'grad5': np.zeros(5)}, frozen=('Q',), k_full={**kf, 'min_eig_full': -1.0}, require_full_relax=True)
+    v_f3 = qm._hessian_reliability(res_ok, good, k_full={**kf, 'well_defined': False, 'reason': 'H_yy not PSD'}, require_full_relax=True)
+    v_f4, v_f5 = qm._hessian_reliability(res_ok, good, k_full=kf, require_full_relax=True), qm._hessian_reliability(res_ok, good, k_full={**kf, 'partial': False}, require_full_relax=True)
+    bad += not _chk("full-relaxation verdict: missing check is NOT a pass when required; joint (Q, M, Δ, Ξ) saddle detected although the blocks are fine; Q frozen exempts the joint block; ill-defined relaxation fails",
+                    (not v_f0[0]) and 'missing' in v_f0[1] and (not v_f1[0]) and 'joint' in v_f1[1] and v_f2[0] and (not v_f3[0]) and 'full relaxation' in v_f3[1], f"{v_f0[1]} | {v_f1[1]} | Q frozen: {v_f2[1]} | {v_f3[1]}")
+    bad += not _chk("full-relaxation verdict: a pass on a PARTIAL relaxation is labelled partial, a complete one is not", v_f4[0] and 'partial' in v_f4[1] and v_f5[0] and 'partial' not in v_f5[1], f"{v_f4[1]} | {v_f5[1]}")
+    st = lambda a, b: qm._branch_stability_state({'sc': {'ok': a}, 'normal': {'ok': b}})
+    bad += not _chk("branch stability state: unknown is never read as ok (verified needs BOTH branches True; any False is unstable)", st(True, True) == 'verified' and st(True, None) == 'unverified' and st(None, None) == 'unverified' and st(False, None) == 'unstable' and st(True, False) == 'unstable' and qm._branch_stability_state({}) == 'unverified',
+                    f"{st(True, True)}, {st(True, None)}, {st(False, None)}, {qm._branch_stability_state({})}")
     bad += not _chk("verdict: mixed-direction saddle detected although every channel curvature is positive", (not v_mixed[0]) and 'mixed' in v_mixed[1], v_mixed[1])
     bad += not _chk("verdict: negative channel curvature detected", (not v_chan[0]) and 'per-channel' in v_chan[1], v_chan[1])
     bad += not _chk("verdict: non-stationary point is no minimum (positive curvature is not enough); frozen variable exempt", (not v_grad[0]) and v_frz[0] and v_good[0], f"{v_grad[1]} | frozen: {v_frz[1]}")
@@ -5896,7 +6116,7 @@ def _chk_hessian_logic() -> int:
         def _make_vertex_params(self, *a, **k):
             return 0.0, {'F_can': -1.0, 'K_frozen': 1.0, 'K_relaxed': 1.0}, 0.0, 0.0, -1.0
         def compute_hessian(self, *a, **k):
-            return {'F_bdg': -1.0, 'F_bulk': -1.0, 'eigenvalues': np.ones(5), 'lambda_min': 1.0, 'per_channel_curvature': np.full(qm._N_DELTA, 2.0), 'per_channel_slope': np.zeros(qm._N_DELTA),
+            return {'F_bdg': -1.0, 'F_bulk': -1.0, 'hessian5': np.eye(5), 'eigenvalues': np.ones(5), 'lambda_min': 1.0, 'per_channel_curvature': np.full(qm._N_DELTA, 2.0), 'per_channel_slope': np.zeros(qm._N_DELTA),
                     'min_active_channel_curvature': -2.0, 'worst_channel': 3, 'worst_channel_name': 'd7a', 'newton_step5': np.zeros(5), 'step_tol5': np.ones(5)}
     res = {'ref': {'M': np.zeros(3), 'Q': 0.01, 'Delta_vec': np.ones(qm._N_DELTA, dtype=complex) * 1e-3, 'Quad67': np.zeros(qm._N_QUAD67, dtype=complex), 'mu': 0.0, 'V_JT_corr': 0.0, 'vertex_cache': None,
                     'converged': True, 'past_qcp': False, 'F_bdg': -1.0, 'K_full': {'error': 'artificial: not computed'}}}
@@ -5920,10 +6140,14 @@ class _FakeTcSolver:
     def _bcs_ratio_2D(self, sc_result, Tc, doping=None, **kw):
         return {'Delta_max': 0.0, 'Delta_min': 0.0, 'Delta_ref': 0.0, 'nodal': False, 'dominant': None, 'coupling_regime': 'unknown', 'T_state': float(self.kT), 'gap_saturated': False}
     def compute_hessian(self, *a, **k):
-        d = {'F_bdg': 0.0, 'F_bulk': 0.0, 'eigenvalues': np.ones(5), 'lambda_min': 1.0, 'newton_step5': np.zeros(5), 'step_tol5': np.ones(5)}
+        d = {'F_bdg': 0.0, 'F_bulk': 0.0, 'grad5': np.zeros(5), 'hessian5': np.eye(5), 'eigenvalues': np.ones(5), 'lambda_min': 1.0, 'newton_step5': np.zeros(5), 'step_tol5': np.ones(5)}
         if self.mode == 'unstable_sc' and np.linalg.norm(a[3]) > 0.0:
             d.update({'min_active_channel_curvature': 2.0, 'full_amp_min_eig': -2.0})
         return d
+    def compute_full_relaxed_stiffness(self, *a, **k):
+        if self.mode == 'full_relax_raises':
+            raise RuntimeError("artificial full-relaxation failure")
+        return {'well_defined': True, 'min_eig_full': -2.0 if (self.mode == 'unstable_joint' and np.linalg.norm(a[3]) > 0.0) else 1.0, 'partial': self.mode != 'complete_relax', 'coverage': 'artificial: 2 of 66 Δ'}
     def solve_self_consistent(self, doping, seed, initial_M=None, initial_Q=0.0, initial_Delta=None, initial_Quad67=None, initial_mu=None, Q_Eg2=0.0, force_delta_zero=False, force_Q_zero=False, max_iter=0, verbose=False):
         T = self.kT
         self.log.append({'T': T, 'normal': bool(force_delta_zero), 'initial_M': initial_M, 'initial_Q': initial_Q, 'initial_Delta': initial_Delta, 'initial_Quad67': initial_Quad67, 'initial_mu': initial_mu})
@@ -5942,7 +6166,7 @@ class _FakeTcSolver:
                 raise RuntimeError("artificial solver failure")
         dvec = np.zeros(qm._N_DELTA, dtype=complex)
         dvec[0] = D
-        return {'converged': conv, 'scf_iteration_converged': conv, 'past_qcp': False, 'F_bdg': F, 'M': np.array([0.2, 0.1, 0.05]) * (1.0 - T), 'Q': 0.01, 'mu': -0.05 + T,
+        return {'target_doping': doping, 'converged': conv, 'scf_iteration_converged': conv, 'past_qcp': False, 'F_bdg': F, 'M': np.array([0.2, 0.1, 0.05]) * (1.0 - T), 'Q': 0.01, 'mu': -0.05 + T,
                 'Delta_vec': dvec, 'Quad67': np.zeros(qm._N_QUAD67, dtype=complex), 'V_JT_corr': 0.0, 'vertex_cache': None}
 
 
@@ -5959,11 +6183,13 @@ def _chk_tc_control() -> int:
         sv = _FakeTcSolver(mode, log=kw.pop('log', None), bad=kw.pop('bad', (None, None)))
         return qm.RMFT_Solver.compute_Tc_thermodynamic(sv, 0.141, ref, T_min=1e-4, T_max=0.20, n_scan=15, n_bisect=10, **kw)
 
+    why = lambda r: ('; stability: ' + str((r.get('stability') or {}).get('sc', {}).get('why'))) if r.get('status') in ('stability_unverified', 'unstable_branch_at_crossing') else ''
+
     log = []
     r = run('ok', log=log)
     bad += not _chk("known first-order crossing at 20 meV is found (bisected) and reported as first-order",
                     r['status'] == 'ok' and abs(r['T_cross'] - 0.02) < 3e-4 and r['transition_order'] == 'first-order' and r['n_bisect_used'] > 0,
-                    f"T_cross={r['T_cross'] * 1e3:.3f} meV, bracket=({r['T_cross_bracket'][0] * 1e3:.3f}, {r['T_cross_bracket'][1] * 1e3:.3f}) meV, T_collapse={r['Tc_spinodal'] * 1e3:.2f} meV, bisections={r['n_bisect_used']}")
+                    f"T_cross={r['T_cross'] * 1e3:.3f} meV, bracket=({r['T_cross_bracket'][0] * 1e3:.3f}, {r['T_cross_bracket'][1] * 1e3:.3f}) meV, T_collapse={r['Tc_spinodal'] * 1e3:.2f} meV, bisections={r['n_bisect_used']}, status={r['status']}" + why(r))
     sc_calls = [c for c in log if (not c['normal']) and c['initial_Delta'] is not None]          # scan / bisection solves (the cooling pass starts cold by design)
     warm = all(c['initial_M'] is not None and c['initial_mu'] is not None and c['initial_Quad67'] is not None for c in sc_calls)
     moving = len({round(float(c['initial_mu']), 9) for c in sc_calls}) > 3                    # the carried μ follows the branch (not the frozen reference state)
@@ -5980,7 +6206,13 @@ def _chk_tc_control() -> int:
     r = run('normal_never_converges')
     bad += not _chk("normal branch never valid → no crossing claimed, status says so", r['T_cross'] == 0.0 and r['status'] in ('crossing_undecided_invalid_points', 'no_valid_points'), f"status={r['status']}")
     r = run('unstable_sc')
-    bad += not _chk("unstable branch at the crossing is flagged (stability check of both branches)", r['status'] == 'unstable_branch_at_crossing', f"status={r['status']}")
+    bad += not _chk("unstable branch at the crossing is flagged (stability check of both branches)", r['status'] == 'unstable_branch_at_crossing', f"status={r['status']}" + why(r))
+    r = run('unstable_joint')
+    bad += not _chk("a saddle visible only in the JOINT (Q, M, Δ, Ξ) block makes the crossing 'unstable_branch_at_crossing'", r['status'] == 'unstable_branch_at_crossing', f"status={r['status']}" + why(r))
+    r = run('full_relax_raises')
+    bad += not _chk("full-relaxation check that raises → stability UNKNOWN: status 'stability_unverified', never 'ok'", r['status'] == 'stability_unverified', f"status={r['status']}")
+    r_p, r_c = run('ok'), run('complete_relax')
+    bad += not _chk("partial relaxation coverage is reported: stability_partial True for the default (partial) check, False when every Δ / Ξ component is relaxed", r_p['status'] == 'ok' and r_p['stability_partial'] is True and r_c['status'] == 'ok' and r_c['stability_partial'] is False, f"default {r_p['stability_partial']} ({r_p['status']}), complete {r_c['stability_partial']} ({r_c['status']})" + why(r_p))
     return int(bad)
 
 
@@ -6018,7 +6250,7 @@ def test_new_channel_irrep_content(solver) -> None:
     for br, idx_arr in (('7a', qm._IDX_7A_ARR), ('7b', qm._IDX_7B_ARR)):
         for i_irr, name in enumerate(qm._IRREP_NAMES):
             dv = np.zeros(qm._N_DELTA, dtype=complex); dv[int(idx_arr[i_irr])] = 1.0
-            H = vb._build_H_stack(k0, np.zeros(3), 0.0, dv, np.zeros(qm._N_DELTA, dtype=complex), 0.0, 1.0, 1.0)[0]
+            H = vb._build_H_stack(k0, np.zeros(3), 0.0, dv, np.zeros(qm._N_QUAD67, dtype=complex), 0.0, 1.0, 1.0)[0]
             D12 = np.array(H[0:2*qm._N_ORB, 2*qm._N_ORB:4*qm._N_ORB]) / phi0[i_irr]
             w_orb, _, _ = _irrep_weights(_nambu24(D12), U24, np.ones(16), ch4, _D4H_IRREPS)
             orb_of[(name, br)] = {k: round(v, 3) for k, v in w_orb.items() if v > 1e-3}
@@ -6132,10 +6364,7 @@ def _buildable(solver, values, attr: str = 'Delta_B1g_static') -> tuple:
     return tuple(ok)
 
 
-def test_trw_symmetry(solver,
-                      Delta_ip_scan=(-0.0, -0.005, -0.01, -0.02),
-                      Quad67_test: float = 0.05, F_amp: float = 0.02, Q_theta: float = 0.01, Q_cov: float = 0.05,
-                      target_doping: float = 0.146) -> None:
+def test_trw_symmetry(solver, Delta_ip_scan=(-0.0, -0.005, -0.01, -0.02),  Quad67_test: float = 0.05, F_amp: float = 0.02, Q_theta: float = 0.01, Q_cov: float = 0.05, target_doping: float = 0.146) -> None:
     """
     [A] D4h vs D2h TRW at Q=0 (differencing full BdG with/without F67; every channel with a TRW weight at once)
     [B] Orbital (L+S) character of D2h rotations in the 6×6 doublet basis
@@ -6553,7 +6782,7 @@ def _trw_ff_partner_report(solver, names: list, kpts: np.ndarray) -> tuple:
             else:
                 partner = qm._PARTNER_PAIRS[nm]
                 diff         = not bool(np.allclose(used, own, atol=1e-12))
-                same_sector  = qm._IRREP_CHAR[partner] == qm._IRREP_CHAR[nm]
+                same_sector  = _IRREP_CHAR[partner] == _IRREP_CHAR[nm]
                 if refn > 1e-12 and usedn > 1e-12:
                     s_ = float(np.vdot(ref, used).real) / refn ** 2
                     prop = bool(np.linalg.norm(used - s_ * ref)
@@ -6957,22 +7186,17 @@ def recompute_orbital_projectors(qm_, p):
 
 def check_hopping_covariance(p, orb_in_basis, Q=0.02):
     """
-    Compare U T_x(Q) U^+ with T_y(−Q) for the CURRENT bond-Q form (T_x = t_x(Q)·W_π,x + T_dd,x, T_y likewise, W_π and T_dd Q-independent) and for the LEGACY orbital-Q form
-    (T_x = t_x·A_xz + t_y·A_yz + t_avg·A_xy, and x<->y).  Under σ_d: A_xz <-> A_yz, A_xy invariant, hop_Wpi_x -> hop_Wpi_y, hop_Tdd_x -> hop_Tdd_y.
+    Compare U T_x(Q) U^+ with T_y(−Q) for the bond-Q form (T_x = t_x(Q)·W_π,x + T_dd,x, T_y likewise, W_π and T_dd Q-independent).  Under σ_d: A_xz <-> A_yz, A_xy invariant, hop_Wpi_x -> hop_Wpi_y, hop_Tdd_x -> hop_Tdd_y.
     """
     A_xz, A_yz, A_xy = orb_in_basis['xz'], orb_in_basis['yz'], orb_in_basis['xy']
     tx, ty = p.effective_hopping_anisotropic(Q)
     txm, tym = p.effective_hopping_anisotropic(-Q)
-    t_avg, t_avg_m = 0.5 * (tx + ty), 0.5 * (txm + tym)
-    # CURRENT form: T_x = t_x(Q)·W_π,x + T_dd,x with a Q-INDEPENDENT direct dd part; σd maps xz ↔ yz, so the image of T_x(Q) must be T_y(−Q)
+    # T_x = t_x(Q)·W_π,x + T_dd,x with a Q-INDEPENDENT direct dd part; σd maps xz ↔ yz, so the image of T_x(Q) must be T_y(−Q)
     V0, V1 = p.V_ddpi, p.rho_dddelta_over_pi * p.V_ddpi
     Wpi_y_img, Tdd_y_img = p.hop_w_par * A_yz + p.hop_w_diag * A_xy, V0 * (A_yz + A_xy) + V1 * A_xz
     err_struct = max(float(np.abs(Wpi_y_img - p.hop_Wpi_y).max()), float(np.abs(Tdd_y_img - p.hop_Tdd_y).max()))
     err_current = max(err_struct, float(np.abs((tx * Wpi_y_img + Tdd_y_img) - (tym * p.hop_Wpi_y + p.hop_Tdd_y)).max()))
-    T_x_leg_sd = tx * A_yz + ty * A_xz + t_avg * A_xy
-    T_y_leg_mQ = tym * A_xz + txm * A_yz + t_avg_m * A_xy
-    err_legacy = float(np.abs(T_x_leg_sd - T_y_leg_mQ).max())
-    return {'current_hopping_err': err_current, 'legacy_hopping_err': err_legacy, 'Q': Q}
+    return {'hopping_err': err_current, 'Q': Q}
 
 # D4 (≅ D4h gerade) irrep products: a term  Q·Δ_i*·Δ_j  (Q ∈ B1g) is invariant iff B1g ∈ Γ_i ⊗ Γ_j
 _D4_PRODUCT = {
@@ -7018,7 +7242,7 @@ def test_linear_coupling(solver,
     [D] Nambu-trace identity
     [E] Full 12×12 irrep decomposition (both static values)
     [F] exact B1g covariance (D4h limit): F(+Q) = F(−Q) in the normal state, σ_d spectral covariance, no A1g–B1g mixing of V_irrep at Q = 0, analytic force = numeric dF/dQ,
-        F(Q, s, d) = F(−Q, ε_s s, ε_d d) for the allowed pair, hopping covariance (current bond-Q form vs the legacy orbital-Q form)
+        F(Q, s, d) = F(−Q, ε_s s, ε_d d) for the allowed pair, hopping covariance (bond-Q form)
     """
     delta_ip_scan = _buildable(solver, delta_ip_scan)
     p = solver.p
@@ -7104,7 +7328,7 @@ def test_linear_coupling(solver,
                     continue
                 dv = np.zeros(qm._N_DELTA, dtype=complex)
                 dv[int(idx_arr[i_irr])] = 1.0
-                H = vb._build_H_stack(k0, np.zeros(3), 0.0, dv, np.zeros(qm._N_DELTA, dtype=complex), 0.0, 1.0, 1.0)[0]
+                H = vb._build_H_stack(k0, np.zeros(3), 0.0, dv, np.zeros(qm._N_QUAD67, dtype=complex), 0.0, 1.0, 1.0)[0]
                 blocks[f'{spec.name}{chan_tag}'] = np.array(H[0:12, 12:24])
         return blocks
 
@@ -7306,7 +7530,7 @@ def test_linear_coupling(solver,
         pass_mix = pass_defect = True
         if check_kernel:
             Gm, _Fcl, VJTc, Vcap, *_ = solver._make_vertex_params(target_doping, M_n, 0.0, zero_D, zero_D, mu_n, gt_n, gJ_n)
-            cache = solver.compute_pairing_kernel_and_build_cache(target_doping, M_n, 0.0, mu_n, gt_n, gJ_n, p.exchange_channels(0.0, gJ_n)[0], Gm, VJTc, Vcap)
+            cache = solver.compute_pairing_kernel_and_build_cache(target_doping, M_n, 0.0, mu_n, gt_n, gJ_n, Gm, VJTc, Vcap)
             names = list(qm._IRREP_NAMES)
             defect = float(np.nanmax(cache['sector_swap_defect'])) if 'sector_swap_defect' in cache else float('nan')
             v_es_d = float(abs(cache['V_irrep'][names.index('es'), names.index('d')]))
@@ -7338,12 +7562,11 @@ def test_linear_coupling(solver,
         pass_pair = bool(dev_cov < tol_cov and dev_odd > 1e-9)
         _log(f"  (F5) allowed pair (s7a[{irrep_D4h.get('s7a', '?')}, ε={eps_s:+d}], d7a[{irrep_D4h.get('d7a', '?')}, ε={eps_d:+d}]): "
              f"|F(Q,s,d)−F(−Q,εs,εd)| = {dev_cov:.2e},  coupling |F(Q,s,d)−F(−Q,s,d)| = {dev_odd:.2e}   {'✓ PASS' if pass_pair else '❌ FAIL'}")
-        # (F6) hopping covariance: the current bond-Q form is covariant, the legacy orbital-Q form is not (information)
+        # (F6) hopping covariance of the bond-Q form
         try:
             hop = check_hopping_covariance(p, recompute_orbital_projectors(qm, p), Q=Q_t)
-            pass_hop = bool(hop['current_hopping_err'] < tol_cov)
-            _log(f"  (F6) hopping covariance U·T_x(Q)·U† = T_y(−Q): current bond-Q form err = {hop['current_hopping_err']:.2e}  {'✓' if pass_hop else '❌ FAIL'};  "
-                 f"legacy orbital-Q form err = {hop['legacy_hopping_err']:.2e} (information: not covariant)")
+            pass_hop = bool(hop['hopping_err'] < tol_cov)
+            _log(f"  (F6) hopping covariance U·T_x(Q)·U† = T_y(−Q): bond-Q form err = {hop['hopping_err']:.2e}  {'✓ PASS' if pass_hop else '❌ FAIL'}")
         except Exception as _e:                                     # the private operator builders may be renamed — never let the information line abort the test
             pass_hop = True
             _log(f"  (F6) hopping covariance diagnostic skipped: {_e}")
@@ -7570,7 +7793,7 @@ def test_delta_curvature_audit(solver, target_doping: float, M_bdg: np.ndarray, 
 
 
 def test_cluster_trw_consistency(solver, target_doping: float, M_bdg: np.ndarray, Q: float, mu: float, g_t: float, g_J: float, tol: float = 1e-12) -> None:
-    """The k-less cluster carries the bulk transverse Weiss field with its k-dependent form factor replaced by a thermal-FS average (_cluster_fs_projection → _cluster_trw_matrices).
+    """The k-less cluster carries the bulk transverse Weiss field with its k-dependent form factor replaced by a thermal-FS average (_cluster_fs_quadrature → _cluster_trw_matrices).
     [1] solver.Phi_trw[:, i] = trw_irrep_scale[i]·_trw_form_factor(i): the form factors the cluster averages are the ones the bulk H uses.
     [2] T_Q parity of the averaged form factor: the normal-state spectrum is T_Q-symmetric, so every T_Q-odd (NN-bond) form factor averages to ZERO and only same-sublattice (NNN / 3NN) irreps reach the cluster.
     [3] structural identity with ARBITRARY real weights w_k (so it does not depend on the FS weights): Σ_k w_k [H(Quad67) − H(0)]_{A–B}(k) = the cluster's uniform matrix and Σ_k w_k [..]_{A–A}(k) = −(its staggered matrix),
@@ -7589,7 +7812,8 @@ def test_cluster_trw_consistency(solver, target_doping: float, M_bdg: np.ndarray
     n_fail += (not ok1)
     _log(f"  [1] Phi_trw = trw_irrep_scale · _trw_form_factor for all {len(names)} irreps   {'✓ PASS' if ok1 else '❌ FAIL'}")
 
-    beta, trw = solver._cluster_fs_projection(M_bdg, Qv, mu, g_t, g_J)
+    _nodes, _wts, trw = solver._cluster_fs_quadrature(M_bdg, Qv, mu, g_t, g_J, 1)
+    beta = float(_nodes[0])
     odd = [i for i, n in enumerate(names) if qm._is_nn_bond(n)]
     even = [i for i, n in enumerate(names) if qm._is_nnn_bond(n) and float(p.trw_irrep_scale[i]) > 1e-12]
     m_odd = float(np.abs(trw[odd]).max())
@@ -7620,8 +7844,97 @@ def test_cluster_trw_consistency(solver, target_doping: float, M_bdg: np.ndarray
     ok3 = e_nn < 1e-9 and e_nnn < 1e-9 and np.linalg.norm(avg_ab) > 1e-14 and np.linalg.norm(avg_aa) > 1e-14
     n_fail += (not ok3)
     _log(f"  [3] arbitrary weights, 7a + 7b: ‖⟨H_AB⟩ − uniform‖/‖⟨H_AB⟩‖ = {e_nn:.1e} (‖⟨H_AB⟩‖ = {np.linalg.norm(avg_ab):.1e});  ‖⟨H_AA⟩ + staggered‖/‖⟨H_AA⟩‖ = {e_nnn:.1e} (‖⟨H_AA⟩‖ = {np.linalg.norm(avg_aa):.1e})   {'✓ PASS' if ok3 else '❌ FAIL'}")
+    # [4] the Gauss nodes of the thermal-FS β_k distribution reproduce its moments (the cluster JT response carries ⟨β²⟩, not ⟨β⟩²)
+    tx_b, ty_b = p.effective_hopping_anisotropic(Qv)
+    beta_k = np.asarray(p.wave_function_weight(tx_b, ty_b, solver.k_points[:, 0], solver.k_points[:, 1]), dtype=float)
+    ev_n = np.linalg.eigvalsh(solver._get_vbdg()._build_H_stack(solver.k_points, M_bdg, Qv, zD, np.zeros(qm._N_QUAD67, dtype=complex), mu, g_t, g_J))
+    f_n = qm._fermi_function(ev_n, solver.kT)
+    wk = solver.k_weights * np.sum(f_n * (1.0 - f_n) / solver.kT, axis=1)
+    wk = wk / wk.sum()
+    m1, m2 = float(np.sum(wk * beta_k)), float(np.sum(wk * beta_k ** 2))
+    nd, wt, _t = solver._cluster_fs_quadrature(M_bdg, Qv, mu, g_t, g_J, qm._CLUSTER_BETA_NODES)
+    nd1, wt1, _t1 = solver._cluster_fs_quadrature(M_bdg, Qv, mu, g_t, g_J, 1)
+    e1, e2 = abs(float(np.dot(wt, nd)) - m1), abs(float(np.dot(wt, nd ** 2)) - m2)
+    ok4 = abs(float(np.sum(wt)) - 1.0) < 1e-12 and e1 < 1e-10 and (e2 < 1e-10 or len(nd) < 2) and abs(float(nd1[0]) - m1) < 1e-10 and float(nd.min()) >= float(beta_k.min()) - 1e-12 and float(nd.max()) <= float(beta_k.max()) + 1e-12
+    n_fail += (not ok4)
+    _log(f"  [4] β_k Gauss quadrature ({len(nd)} nodes): Σw = 1, ⟨β⟩ = {m1:.6f} (error {e1:.1e}), ⟨β²⟩ = {m2:.6f} (error {e2:.1e}), 1 node = ⟨β⟩; ⟨β²⟩/⟨β⟩² = {m2 / m1 ** 2:.4f}   {'✓ PASS' if ok4 else '❌ FAIL'}")
     _log(f"  {'✓ PASS' if n_fail == 0 else '❌ FAIL'} — cluster TRW is the thermal-FS average of the bulk TRW")
     _log("=" * 78)
+
+
+def _swap_resolved_top(K: np.ndarray, perm: np.ndarray) -> Tuple[float, float, float]:
+    """Top eigenvalues of the symmetric FS kernel K restricted to the σd-even and σd-odd subspaces of the FS sample, plus the covariance defect.
+
+    perm : involution of the sample for the diagonal mirror (kx, ky) → (ky, kx), closed sample with σd-invariant weights).
+    Returns (λ_even, λ_odd, defect), defect = max|K − P K Pᵀ| / max|K|. If K commutes with the swap (a C4-covariant kernel) λ_even / λ_odd are the exact top eigenvalues of the two D4h irreps that share the sector
+    (A1g / B1g for mx = my = +1, B2g / A2g for mx = my = −1).  If it does not (defect > 0), they are still the best swap-even / swap-odd pairing states (variational), but no longer exact irreps."""
+    n = len(perm)
+    ar = np.arange(n)
+    idx_fix = np.flatnonzero(perm == ar)
+    idx_a = np.flatnonzero(perm > ar)
+    idx_b = perm[idx_a]
+    nf, npair = len(idx_fix), len(idx_a)
+    B_e = np.zeros((n, nf + npair))
+    B_o = np.zeros((n, npair))
+    B_e[idx_fix, np.arange(nf)] = 1.0
+    r = np.arange(npair)
+    B_e[idx_a, nf + r] = B_e[idx_b, nf + r] = 1.0 / math.sqrt(2.0)
+    B_o[idx_a, r] = 1.0 / math.sqrt(2.0)
+    B_o[idx_b, r] = -1.0 / math.sqrt(2.0)
+    K = 0.5 * (K + K.T)
+    lam_e = float(np.linalg.eigvalsh(B_e.T @ K @ B_e)[-1]) if B_e.shape[1] else float('nan')
+    lam_o = float(np.linalg.eigvalsh(B_o.T @ K @ B_o)[-1]) if B_o.shape[1] else float('nan')
+    defect = float(np.max(np.abs(K - K[np.ix_(perm, perm)])) / max(float(np.max(np.abs(K))), 1e-300))
+    return lam_e, lam_o, defect
+    
+def _multiplet_row_frames(frame_k: np.ndarray, k_idx: np.ndarray, band_idx: np.ndarray, groups_per_k: List[Tuple[Tuple[int, ...], ...]], width: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """Gauge-invariant effective frames of the normal-state FS rows.
+
+    For a row whose Kramers doublet is ISOLATED the frame is the exact rank-2 Kramers
+    frame (U U† = P_doublet, Tr = 2) and every complete Kramers contraction is U(2)-
+    invariant.  For a row inside a degenerate multiplet of g doublets the rank-2 projector
+    returned by the diagonaliser is NOT gauge invariant (eigh may pick any two-plane of the
+    2g-dimensional subspace), so the frame is built from the WHOLE multiplet with the
+    equal-share weight
+
+        U U† = (1/g)·P_multiplet ,   Tr = 2 ,
+
+    i.e. the **Haar average of the rank-2 projector over all two-planes of the
+    multiplet**.  This is a deliberate choice (the equal-share prescription) that
+    restores gauge invariance; it is NOT the exact solution of the two-electron problem
+    in the degenerate subspace.  For g = 1 it reduces EXACTLY to the rank-2 frame.
+    The hole half of the BdG vector is zero (the particle block only), as in the
+    rank-2 frame.
+
+    Returns (U (N, _N_BDG, R), group_size (N,)) with R = 2·max(g) (the caller may ask for
+    a wider R so that all rows share one frame width).
+    """
+    k_idx = np.asarray(k_idx, dtype=np.int64)
+    band_idx = np.asarray(band_idx, dtype=np.int64)
+    n = len(k_idx)
+    grp = np.ones(n, dtype=np.int64)
+    row_groups: List[Tuple[int, ...]] = []
+    for r in range(n):
+        k = int(k_idx[r]); b = int(band_idx[r])
+        for g in groups_per_k[k]:
+            if b in g:
+                row_groups.append(g); grp[r] = len(g); break
+        else:
+            row_groups.append((b,))
+    R = int(2 * grp.max()) if n else 2
+    if width is not None:
+        R = max(R, int(width))
+    U = np.zeros((n, qm._N_BDG, R), dtype=complex)
+    for r in range(n):
+        g = row_groups[r]
+        k = int(k_idx[r])
+        if len(g) == 1:
+            U[r, :2*qm._N_ORB, :2] = frame_k[k, :, g[0], :]
+        else:
+            cols = np.asarray(g, dtype=np.int64)
+            # NB: frame_k[k][:, cols, :] (and NOT frame_k[k, :, cols, :]) — with mixed basic/advanced indexing numpy moves the advanced axis to the FRONT.
+            U[r, :2*qm._N_ORB, :2*len(g)] = frame_k[k][:, cols, :].reshape(2*qm._N_ORB, 2*len(g)) / np.sqrt(float(len(g)))
+    return U, grp
 
 
 def _run_all_tests(states_path: str | None = None, only: tuple = ()) -> int:
@@ -7679,7 +7992,7 @@ def _run_all_tests(states_path: str | None = None, only: tuple = ()) -> int:
     _step("Channel registry: bond content, Slater–Koster hopping, T_Q / mirror characters / D4h labels (import-time checks)", _registry_checks)
     _step("Lattice stiffness definitions: K_frozen_full = K_bulk + ΔK_cluster, K_full_relaxed ≤ K_frozen_full (normal state)", test_lattice_stiffness_definitions, solver, target_doping, M_bdg, Q_n, Delta_vec_n, Quad67_vec_n, n_bdg, mu_bdg, g_t, g_J, None, "normal state")
     _step("Lattice stiffness definitions: K_frozen_full = K_bulk + ΔK_cluster, K_full_relaxed ≤ K_frozen_full (SC state)", test_lattice_stiffness_definitions, solver, target_doping, M_bdg_sc, Q_sc, Delta_vec_sc, Quad67_vec_sc, n_sc, mu_sc, g_t, g_J, cache_sc, "SC state")
-    _step("Cluster K_eff diagnostics (K_cluster = K_full − K_MF per site, Q / M² dependence, Δ-dependence, N → SC JT label)", test_cluster_K_eff_diagnostics, solver, target_doping, M_bdg_sc, Q_sc, Delta_vec_sc, Quad67_vec_sc, n_sc, mu_sc, g_t, g_J, M_normal=M_bdg, mu_normal=mu_bdg, vertex_cache=cache_sc)
+    _step("Cluster K_eff diagnostics (K_cluster split into exchange and JT parts, Q / M² dependence, Δ-dependence, N → SC JT label, local-JT decomposition)", test_cluster_K_eff_diagnostics, solver, target_doping, M_bdg_sc, Q_sc, Delta_vec_sc, Quad67_vec_sc, n_sc, mu_sc, g_t, g_J, M_normal=M_bdg, mu_normal=mu_bdg, vertex_cache=cache_sc)
     _step("Diagnose simulated SC state", test_simulated_sc_state_diagnostic, solver, target_doping, M_bdg_sc, Q_sc, Delta_vec_sc, Quad67_vec_sc, n_sc, mu_sc, g_t, g_J, M_bdg, n_bdg, mu_bdg, ctx=ctx_sc, vertex_cache=cache_sc)
     _step("Q-path δK-vs-BFS (does SC softening survive at finite Q?)", test_Q_path_dK_and_BFS, solver, target_doping, M_bdg_sc, Q_scan=[0.0, 0.005, 0.010, 0.015, 0.020, 0.030, 0.050], Delta_vec_sc=Delta_vec_sc, Quad67_vec_sc=Quad67_vec_sc, n_kspace=n_sc, mu_sc=mu_sc, g_t=g_t, g_J=g_J, M_normal=M_bdg, mu_normal=mu_bdg, vertex_cache=cache_sc)
     _step("Bogoliubov Fermi surface fast probe", probe_bogoliubov_fermi_surface_fast, solver, target_doping, M_bdg_sc, Q_sc, Delta_vec_sc, Quad67_vec_sc, n_sc, mu_sc, g_t, g_J)
@@ -7696,7 +8009,7 @@ def _run_all_tests(states_path: str | None = None, only: tuple = ()) -> int:
     _step("2D phase stiffness and the Kosterlitz–Thouless bound", test_phase_stiffness_KT_bound, solver, target_doping, M_bdg_sc, Q_sc, Delta_vec_sc, Quad67_vec_sc, n_sc, mu_sc, g_t, g_J, Tc_mf=None)
     _step("RPA determinant-coupling isolation", test_rpa_determinant_coupling_isolation, solver, target_doping, M_bdg_sc, Q_sc, Delta_vec_sc, Quad67_vec_sc, n_sc, mu_sc, g_t, g_J, ctx=ctx_sc)
     _step("BdG free-energy consistency test (normal state)", test_bdg_energy_consistency, solver, target_doping, M_bdg, Q_n, Delta_vec_n, Quad67_vec_n, n_bdg, mu_bdg, g_t, g_J, 0.0, cache=cache_n, K_eff_for_free_energy=params.K_lattice, K_eff_Eg2_for_free_energy=params.K_lattice_Eg2)
-    _step("Superexchange: Bloch–des Cloizeaux H_eff on SK bonds, Pauli tensor / Wigner–Eckart κ, code chain, isotropic-cluster probe", test_superexchange_convention_and_Heisenberg_factor, solver, target_doping, t_pd_scan=(0.30, 0.35, 0.40, 0.45), U_dd_scan=(1.8, 2.0, 2.3, 2.6), J_H_scan=(0.0, 0.05, 0.10, 0.15, 0.20), M_channels_for_weighting=M_bdg)
+    _step("Superexchange: Bloch–des Cloizeaux H_eff on SK bonds, Pauli tensor / Wigner–Eckart κ, κ(Q) grid, code chain", test_superexchange_convention_and_Heisenberg_factor, solver, target_doping, t_pd_scan=(0.30, 0.35, 0.40, 0.45), U_dd_scan=(1.8, 2.0, 2.3, 2.6), J_H_scan=(0.0, 0.05, 0.10, 0.15, 0.20), M_channels_for_weighting=M_bdg)
     _step("Isotropic Gutzwiller hopping test", test_isotropic_gutzwiller_hopping, solver, target_doping, M_bdg, Q_n, n_bdg, mu_bdg, g_t, g_J, ctx=ctx)
     _step("Second-neighbor hopping necessity test", test_second_neighbor_hopping_necessity, solver, target_doping, M_bdg, Q_n, n_bdg, mu_bdg, g_t, g_J, ctx=ctx)
     _step("Third-neighbor hopping necessity test", test_third_neighbor_hopping_necessity, solver, target_doping, M_bdg, Q_n, n_bdg, mu_bdg, g_t, g_J, ctx=ctx)
@@ -7718,8 +8031,7 @@ def _run_all_tests(states_path: str | None = None, only: tuple = ()) -> int:
     _step("G-matrix collective-instability diagnostic", compute_G_instability, solver, target_doping, float(np.linalg.norm(M_bdg)), mu_bdg, n_bdg, g_t, g_J, g_Das, g_Dad)
     _step("chi_SQ(q) full BZ scan", estimate_chi_SQ_q_full, solver, target_doping, M_bdg_sc, Q_sc, Delta_vec_sc, Quad67_vec_sc, n_sc, mu_sc, g_t, g_J, n_q=35)
     _step("RPA pairing vertex (normal + SC + comparison)", test_rpa_vertex, solver, target_doping, M_normal=M_bdg, n_kspace_n=n_bdg, mu_n=mu_bdg, M_sc=M_bdg_sc, Q_sc=Q_sc, Delta_vec=Delta_vec_sc, Quad67_vec=Quad67_vec_sc, n_sc=n_sc, mu_sc=mu_sc, g_t=g_t, g_J=g_J, ctx_normal=ctx, ctx_sc=ctx_sc, run_one_shot_trw_toggle=True, run_full_ab_check=True)
-    _step("Pair-vertex assembly vs SCF cache (normal state)", test_vertex_assembly_vs_cache, solver, target_doping, M_bdg, Q_n, Delta_vec_n, Quad67_vec_n, n_bdg, mu_bdg, g_t, g_J)
-    _step("G-sector kernel: independent re-assembly vs SCF cache (normal state)", test_sector_kernel_vs_cache, solver, target_doping, M_bdg, Q_n, Quad67_vec_n, n_bdg, mu_bdg, g_t, g_J, Delta_vec=Delta_vec_n)
+    _step("Pair vertex + G-sector kernel: independent re-assembly vs SCF cache (band-resolved FS, normal state)", test_vertex_assembly_vs_cache, solver, target_doping, M_bdg, Q_n, Delta_vec_n, Quad67_vec_n, n_bdg, mu_bdg, g_t, g_J)
     return _print_summary()
 
 if __name__ == "__main__":
