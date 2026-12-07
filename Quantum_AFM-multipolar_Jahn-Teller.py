@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from scipy.linalg import eigh as _scipy_eigh, null_space as _null_space, block_diag as _block_diag
 from scipy.interpolate import CubicSpline
 from scipy.optimize import brentq
-from scipy.sparse import coo_matrix, csr_matrix
+from scipy.sparse import coo_matrix, csr_matrix, kron as _sparse_kron
 from scipy.sparse.csgraph import connected_components
 from dataclasses import dataclass, replace
 from typing import Tuple, Dict, List, Optional, Callable, Any
@@ -141,7 +141,8 @@ _IR_S, _IR_ES, _IR_D, _IR_PX, _IR_PY = (_IRREP_NAMES.index(_n) for _n in ('s', '
 _EU_PARTNER_PAIRS = {name: ('px' if name.startswith('py') else 'py') + name[2:] for name in _IRREP_NAMES if _IRREP_D4H[name] == 'Eu'}
 _D4H_B1G_PRODUCT = {'A1g': 'B1g', 'A2g': 'B2g', 'B1g': 'A1g', 'B2g': 'A2g', 'Eu': 'Eu'}
 _PSI_D4H = {name: _D4H_B1G_PRODUCT[label] for name, label in _IRREP_D4H.items()}
-_HESS5_NAMES = ('M_G6', 'M_G7a', 'M_G7b', 'Q', 'Delta')
+_MOM_NAMES   = ('M_G6', 'M_G7a', 'M_G7b', 'M_Sint')   # static staggered order parameters M: the three intradoublet S^{M_axis} moments (Γ6, Γ7a, Γ7b) + the interdoublet S^{M_axis} moment
+_HESS_NAMES  = _MOM_NAMES + ('Q', 'Delta')            # coordinates of the (M, Q, |Δ|) Hessian
 
 # ── Orbital / BdG basis size ─────────────────────────────────────────────────────────────
 _BAND_DEGENERACY_TOL   : float = 1e-6   # eV: signed-energy separation defining an unresolved multiplet
@@ -154,7 +155,6 @@ _IDX_7A_ARR            : np.ndarray = np.arange(_N_IRREP, dtype=int)
 _IDX_7B_ARR            : np.ndarray = _N_IRREP + np.arange(_N_IRREP, dtype=int)
 _PAIR_BASIS_HARMONIC   : tuple = tuple(i for _branch in _PAIR_BRANCH_NAMES for _component in _PAIR_COMPONENT_NAMES for i in range(_N_IRREP))
 _PAIR_BRANCH_HARMONIC  : tuple = tuple(i for _component in _PAIR_COMPONENT_NAMES for i in range(_N_IRREP))
-_PAIR_BASIS_COMPONENT  : tuple = tuple(c for _branch in _PAIR_BRANCH_NAMES for c in range(_N_PAIR_COMPONENTS) for _i in range(_N_IRREP))
 _N_ORB                 : int   = 6                                                   # orbital flavors [Γ6↑,Γ6↓,Γ7a↑,Γ7a↓,Γ7b↑,Γ7b↓]: full 3-Kramers-doublet CF+SOC manifold, no downfolding.
 _N_BDG                 : int   = 4 * _N_ORB                                          # 24: BdG dimension = 2 sublattices (A,B) × particle/hole × N_ORB.
 _CHANNEL_ORB_IDX       : tuple = ((0, 1), (2, 3), (4, 5))                            # orbital indices per channel in the 6-dim basis
@@ -168,7 +168,12 @@ _N_QUAD67              : int   = 2 * _N_IRREP
 
 # ── Cluster (local irreducible vertex) ───────────────────────────────────────────────────                                             
 _SPIN_AXES             : tuple = ('x', 'y', 'z')
-_N_SPIN_CHANNELS       : int   = len(_SPIN_AXES) * _N_PAIR_SECTORS                   # all three Kramers-pseudospin components × three doublets
+_N_SPIN_CHANNELS       : int   = len(_SPIN_AXES) * _N_PAIR_SECTORS
+_N_RPA_SPIN_CHANNELS   : int   = _N_SPIN_CHANNELS + len(_SPIN_AXES)                   # 9 intradoublet + 3 interdoublet spin channels
+_N_MOM                 : int   = len(_MOM_NAMES)                                     # static order parameters: 3 intradoublet S^{M_axis} + 1 interdoublet S^{M_axis} (the collinear component of the 3 interdoublet RPA spin channels)
+_I_M_INT               : int   = _N_MOM - 1                                          # index of the interdoublet moment inside M
+_I_Q                   : int   = _N_MOM                                              # Q and |Δ| follow the moments in the (M, Q, |Δ|) Hessian coordinates
+_I_D                   : int   = _N_MOM + 1
 _CLUSTER_SIZE          : int   = 4                                                   # 2x2 plaquette
 _N_CLUSTER             : int   = _N_ORB ** _CLUSTER_SIZE
 _CLUSTER_BETA_NODES    : int   = 3                                                   # Gauss nodes of the thermal-FS distribution of β_k(Q) in the cluster JT coupling (1 = the average β̄)
@@ -205,9 +210,8 @@ _FULL_RELAX_FLAT_TOL   : float = 0.05               # the largest Schur term the
 _FULL_RELAX_F_NOISE    : float = 1e-10              # eV; assumed absolute noise of ONE total-free-energy evaluation (μ re-fit at _MU_DENSITY_TOL, eigensolver, cluster ED). Sets the finite-difference step floor h ≥ sqrt(4·F_noise/H_noise) and the flat-mode cut-off of the relaxed-stiffness check: a Hessian element carries the noise 4·F_noise/(h_i h_j)
 _FULL_RELAX_H_NOISE    : float = 0.05               # target noise of one finite-difference Hessian element (same units as K); with _FULL_RELAX_F_NOISE it fixes the step floor of the M, Δ, Ξ stencils
 _FULL_RELAX_XI_MIN     : float = 1e-6               # a Ξ channel enters the relaxed set only if |Ξ| + |⟨Ô⟩ − Ξ| exceeds this; below it the channel is numerically zero by symmetry and its Hessian row is pure noise
-_SECTOR_SCAN_MIN_GAIN  : float = 0.02               # library scan: a candidate harmonic is suggested only if it raises the resolved weight of the sector eigenvector by at least this much
 _SECTOR_DEGENERACY_RTOL: float = 1e-8               # eigenvalues of a sector kernel within this relative distance of the top one form its degenerate top subspace (σd pairs such as A2u/B2u). eigh returns an arbitrary basis inside it, so resolved / C / frac / vraw are taken on the whole subspace, not on one basis vector
-_SECTOR_COVERED_MIN    : float = 0.5                # a pair sector is 'covered' if the fixed-orbital library resolves at least this fraction of its leading eigen-subspace across all independent orbital pair blocks. Below it the sector λ is UNCOVERED: reported as lambda_uncovered_max and included in lambda_lin_max_all, but it cannot drive the SCF
+_SECTOR_COVERED_MIN    : float = 0.5                # minimum full-FS eigenmode coverage by the fixed-orbital pair library
 
 # ── NOT free parameters ───────────────────────────────────────────────────────────────────
 _EV_TO_K               : float = 11604.518121       # 1 eV in Kelvin
@@ -231,14 +235,12 @@ _FS_NAT_MAX           : int   = 2000                # cap on the Fermi-surface s
 _FS_ORBIT_TIE_RTOL    : float = 1e-9                # relative score difference below which two FS orbits are TIED (degenerate by a symmetry of the spectrum) and enter / leave the sample together
 _VERTEX_DIAG_MIN_FS   : int   = 10                  # minimum FS points required for V_mat structure diagnostics; below this std/mean statistics are unreliable.
 _NODAL_REGION_PCTL    : int   = 25                  # lower and upper 25% percentile for node gap estimation
-_Q_UNIQUE_SCALE       : int   = 100000              # integer scaling factor for unique q pairs
 _BZ_NORM              : float = (2.0 * np.pi) ** 2  # BZ area in reduced coordinates (a=1, ħ=1): area = (2π)², FS arc-length integration measure is dl/((2π)²·vF)
 _FS_CACHE_TOL         : float = 1e-3                # parameter-change threshold for FS-points cache invalidation
 
 # ── Tc diagnostics ──────────────────────────────────────────────────────────────────────────
-_BCS_RATIO_STRONG     : float = 3.8                 # 2Δ/kTc > this → strong coupling
+_BCS_RATIO_STRONG     : float = 3.8                 # 2Δ/kTc > this → strong coupling (weak-coupling isotropic s-wave BCS: 2π/e^γ = 3.528)
 _BCS_RATIO_EXOTIC     : float = 6.0                 # 2Δ/kTc > this → exotic / non-phononic
-_BCS_RATIO_S_WAVE     : float = 3.528               # weak-coupling BCS, isotropic gap: 2Δ/kTc = 2π/e^γ. The three thresholds above are calibrated to this baseline
 _GAP_NODAL_ANISO      : float = 0.25                # min/max spectral FS gap below this → gap has (near-)nodes (diagnostic label only)
 _GAP_REF_TOP_FRAC     : float = 0.10                # Δ_ref = FS-weighted mean of the largest this-fraction of the spectral FS gap (robust FS maximum)
 _GAP_N_SUB            : int   = 60                  # FS points (farthest-point sampled: uniform coverage of the FS contour) on which the spectral gap is searched; one line search per point
@@ -257,7 +259,6 @@ _GL_MAX_PTS           : int   = 4                   # upper window of recent sta
 _GL_DELTA_MIN         : float = 2e-3                # |Δ| floor for GL fit points (below this: numerically unreliable)
 _GL_SPINODAL_JUMP     : float = 0.15                # Δ_spinodal/Δ_0 below this → GL extrapolation reliable
 _THRESHOLD_RATIO      : float = 0.02                # 2% difference threshold for first-order classification
-_TC_LIN_DELTA_EPS     : float = 2.0e-5              # FD step for ∂anom_correlator/∂Δ at Δ=0 (anom_correlator is ODD in Δ (anomalous amplitude ∝ Δ), so the truncation error is (eps/ξ_eff)² with ξ_eff = min(kT, t_eff)
 _TC_LIN_COMPLEX_TOL   : float = 0.1                 # a gap-equation eigenvalue λ with |Im λ| / |λ| above this is complex (TRS-broken mode: not a static instability, never read as Λ); it is flagged only once its real part also exceeds this (in units of the Λ = 1 level: rounding-noise eigenvalues of a rank-deficient B·R do not count)
 _TC_TARGET_K          : float = 230
 _TC_LIN_T_LO_FRAC     : float = 0.5                 # default T_grid of compute_Tc_linearized_normal: geometric from this × the solver's kT ...
@@ -274,11 +275,21 @@ _ETA_DELTA_FRAC       : float = 0.02                # anomalous η += _ETA_DELTA
 _ETA_GRID_FLOOR       : float = 0.001               # η ≥ _ETA_GRID_FLOOR · t0  (k-grid aliasing floor; ~bandwidth/N_k²)
 
 # ── RPA / Moriya spin-fluctuation damping ─────────────────────────────────────────────────
-_MORIYA_LANDAU_M_STEP : float = 0.06                # finite-difference probe step for the Landau coefficients in physical M units
-_MORIYA_Q_N            : int   = 8                   # q mesh per direction for the SCR BZ average when the k mesh exceeds 16×16; includes Γ and (π,π)
+_POLISH_MAX_ITER      : int   = 6                   # saddle-free Newton iterations of that polish
+_POLISH_GRAD_TOL      : float = 2e-4                # eV: stop when max|∂F_phys/∂M_d| is below this
+_POLISH_MAX_STEP      : float = 0.05                # max-norm trust radius of a polish step (physical M units)
+_MORIYA_SOFT_MIN_G6   : float = 0.15                # minimum |Γ6 component| of the soft Hessian mode for it to be used as the Landau ray (else the pure Γ6 ray is kept)
+_MORIYA_LANDAU_M_STEP : float = 0.06                # UPPER bound of the finite-difference probe step for the Landau coefficients in physical M units
+_MORIYA_LANDAU_M_STEP_MIN : float = 0.0025          # lower bound; the quartic is accepted only after a two-step noise/sensitivity check
+_MORIYA_B_REL_TOL     : float = 0.35                # maximum relative change of b_M between h and h/2
+_MORIYA_B_NOISE_SIGMA : float = 3.0                 # b_M must exceed this many propagated FD-noise standard deviations
+_MORIYA_LW_KT_FRAC    : float = 0.25                # the outermost stencil point (±2h) may carry a Weiss field of at most this fraction of kT: beyond it the local multiplets saturate and the stencil measures the saturating cluster term, not the Landau quartic (set to inf to restore the fixed step)
+_MORIYA_Q_N           : int   = 8                   # q mesh per direction for the SCR BZ average when the k mesh exceeds 16×16; includes Γ and (π,π)
 _RPA_BW_FACTOR        : float = 8.0                 # 2D t-t'-t'' BW = 8t exactly when |t'/t|<0.5 and t''/t<(1−t'/t)/2 (t' and t'' cancel at (0,0) and (π,π) corners).
-_RPA_STONER_MAX       : float = 0.99                # static spin RPA is kept below its instability: χ0_spin is rescaled so that max Re eig(J_q χ0_spin) ≤ this
-_PAST_QCP_STONER_TOL  : float = 1e-6                # RPA instability is flagged at max eig(Uχ0) ≥ 1 + tol (the guard rescales χ0 to _RPA_STONER_MAX, so the raw factor is what is tested; tol absorbs numerical noise at a Goldstone-like edge)
+_TRANSVERSE_Q_N       : int   = 2                   # small uniform q mesh for the transverse stability check
+_RPA_STONER_LIMIT     : float = 1.0                 # SC-state RPA rejection threshold; formal pole at 1
+_RPA_STONER_CAP       : float = 0.99                # global normal-state pairing-kernel cap used only to continue a nonlinear SC seed
+_RPA_STONER_WARN      : float = 0.9                 # diagnostic warning threshold only; the mathematical RPA pole is at Stoner = 1
 _RPA_V_CAP_ALPHA      : float = 2.2                 # Perturbative RPA breaks down when V_pair ~ O(bandwidth); V_cap = α·max(8·max(|tx|,|ty|), J_eff). 2.2× headroom above the BEC-BCS crossover energy while preventing runaway at the AFM QCP   
 _RPA_DET_WARN         : float = 0.11                # QCP proximity warning threshold for diagnostics and SCF adaptive mixing.
 _RPA_QCP_PENALTY      : float = 0.40                # α reduction per unit |det_afm|<0 past QCP (used in SCF near-critical detection, BO near_qcp flag).
@@ -311,6 +322,10 @@ _KICK_JCHI_EXCESS_CTR : float = 0.70                # J·χ_SS-excess onset for 
 _KICK_REDUCTION_AMP   : float = 3.88                # amplitude of M-kick reduction: M_kick × (1 − this × excess)
 _Q_SEED_THR           : float = 3e-4                # initial |Q| (sign +) when initial_Q is smaller: only a starting point, the Q update (solve_Q_slave window) takes over; the PDF's 1e-4 / 1e-2 (pure JT mode) are not implemented
 _KICK_M_CLIP_ABS      : float = 0.9                 # absolute bound on each signed channel magnetisation
+_GAPMAP_EPS           : float = 1e-6                # eV: probe amplitude (max-norm) of the linearised gap-map matvec
+_GAPMAP_NCV           : int   = 20                  # Arnoldi subspace size
+_GAPMAP_MAXITER       : int   = 200                 # Arnoldi restarts
+_GAPMAP_GRID          : int   = 14                  # log-grid points for the amplitude bracketing rho(a)=max|G(a v)|/a
 _KICK_DELTA_MAX_FRAC  : float = 0.4                 # maximum allowed seed gap as a fraction of the effective hopping scale t_eff.
 _KICK_MIXING_FLOOR    : float = 0.004               # minimum mixing weight in the kick; prevents α from collapsing to zero when λ_plus is huge.
 _KICK_MIXING_SCALE    : float = 4.0                 # damping scale for λ_plus in α = _MIXING / (1 + scale·log1p(λ_plus)).
@@ -357,10 +372,6 @@ _M_J_EFF_FLOOR_FRAC   : float = 0.20                # j_eff_floor = max(|J_eff|,
 _MU_LM                : float = 3.0                 # Levenberg–Marquardt floor for M Newton step, larger → smaller γ_M → more conservative M update.
 _TR_M_STEP_MAX        : float = 0.1                 # Upper bound on |ΔM| (eV). Reduced when J_eff/t_eff is large (stiff landscape) or near QCP (flat curvature).
 _TR_M_STEP_MIN_FLOOR  : float = 1e-3                # absolute minimum step — prevents total freeze near M→0
-_Q_LM_FRAC            : float = 0.08                # Q-channel LM floor as a *fraction of self._K_bare*, not an absolute eV/Å² constant
-_MU_LM_DELTA          : float = 3.0                 # Levenberg–Marquardt floor for the Δ Newton step (2×2 analogue of _MU_LM)
-_ALPHA_HF_DELTA       : float = 0.75                # Newton vs BdG-fixpoint blend for Δ update (0=fixpoint, 1=Newton); more conservative than _ALPHA_HF since Δ has two coupled channels and is already jump-capped downstream
-_TR_DELTA_STEP_MAX    : float = 0.1                 # Upper bound on |Δ_newton_step| per channel per iteration (eV, same scale as _TR_M_STEP_MAX)
 
 # ── Anderson mixing ──────────────────────────────────────────────────────────────────────────
 _ANDERSON_TIKHONOV    : float = 1e-8                # Tikhonov β / diag_max in Anderson normal equations
@@ -376,10 +387,6 @@ _CYCLE_DAMP_FAC       : float = 0.45                # alpha reduction factor whe
 # ── Orbital-character / coherence-length thresholds ──────────────────────────────────────────
 _XI_NODAL_MIN         : float = 2.0                 # ξ/a > this required for coherent nodal quasiparticles (BCS side)
 _ORBITAL_SEL_FRAC     : float = 0.15                # |ξ_Γ₆ − ξ_Γ₇|/ξ > this → system classified as orbitally selective
-
-# ── IC (inter-channel) correction ratio bounds ───────────────────────────────────────────────
-_IC_RATIO_FLOOR       : float = 1.05                # r < this → negligible IC, no suppression applied
-_IC_RATIO_CAP         : float = 3.00                # r > this → very strong IC, cap reduction to avoid too small M
 
 # ── Thermodynamics / μ-solver ────────────────────────────────────────────────────────────────
 _FERMI_ARG_CLIP       : float = 100.0               # clip argument of exp() in Fermi function
@@ -397,7 +404,6 @@ _ALPHA_MIX_2X2        : float = 0.6                 # blend weight of 2×2 eigen
 _BCS_SEED_FRACTION    : float = 0.1                 # BCS seed magnitude as fraction of t_eff
 _DELTA_JUMP_CAP       : float = 5.0                 # max |Δ_new| / |Δ_current| ratio per iteration
 _DELTA_ABS_FLOOR      : float = 1e-4                # eV — absolute |Δ| below which the jump limiter is bypassed (seed-gap free-growth phase). floor is ~0.7–2% of t0
-_PHI_D_FLOOR          : float = 1e-3                # minimum φ_d max value to enable nodal/antinodal decomposition
 _KERNEL_DIR_MIN_FRAC  : float = 0.5                 # when the fixed-point gap amplitude is below this fraction of the 2×2 kernel eigenvector amplitude, the 2×2 eigenvector direction is allowed to dominate the mixing
 
 # ── Physical thresholds (SC viability / Mott) ────────────────────────────────────────────────
@@ -486,6 +492,14 @@ def _g_apply(op: tuple, kx, ky):
     sh = np.pi if t == -1 else 0.0
     return mx * kx + sh, my * ky + sh
 
+def _as_moment_vector(M) -> np.ndarray:
+    """Static order-parameter vector of length _N_MOM. A legacy intradoublet-only seed (length _N_PAIR_SECTORS) gets a zero interdoublet component."""
+    M = np.array(M, dtype=float).reshape(-1)
+    if M.size == _N_PAIR_SECTORS:
+        M = np.append(M, 0.0)
+    if M.size != _N_MOM:
+        raise ValueError(f"M must have {_N_MOM} components {_MOM_NAMES}, got {M.size}")
+    return M
 
 def _scf_log(tag: str, msg: str, verbose: bool = True) -> None:
     """Thread-safe logger.  tag is left-padded to 18 chars so columns stay aligned."""
@@ -699,7 +713,7 @@ def _compute_pair_correlator(k_weights: np.ndarray, Phi_irrep_k: np.ndarray, ev:
     out_total = np.zeros((_N_GAP_BRANCHES, _N_PAIR_COMPONENTS, _N_IRREP), dtype=complex)
     out_intra = np.zeros_like(out_total)
     out_inter = np.zeros_like(out_total)
-    g_blocks = [_block_gutzwiller_irrep_vector(b, g_Delta_s, g_Delta_ad, g_Delta_bd, g_t) for b in range(_N_GAP_BRANCHES)]
+    g_blocks = [_gutzwiller_irrep_vector(g_Delta_s, _block_bond_gutzwiller(b, g_Delta_s, g_Delta_ad, g_Delta_bd), g_t) for b in range(_N_GAP_BRANCHES)]
 
     links_k = np.asarray(info['degenerate_link_k'], dtype=bool)
     links_m = np.asarray(info['degenerate_link_minus_k'], dtype=bool)
@@ -769,7 +783,7 @@ def _interband_splitting_report(anom_parts: dict, D_out: np.ndarray, xi_normal: 
             'split_median': split_med, 'split_p10': split_p10,
             'total_weight': float(np.sum(np.abs(D_out) ** 2))}
 
-def _degenerate_links(pair_energy: np.ndarray, tol: Optional[float] = None) -> np.ndarray:
+def _degenerate_links(pair_energy: np.ndarray) -> np.ndarray:
     """links[k, ib] = True  <=>  signed doublet energies ib and ib+1 are unresolved at row k.
 
     A per-band boolean mask is NOT enough to recover multiplets: with doublets
@@ -778,9 +792,7 @@ def _degenerate_links(pair_energy: np.ndarray, tol: Optional[float] = None) -> n
     multiplets (with a different energy) into one.  The group boundaries live
     on the LINKS between neighbouring bands, so those are what is stored.
     """
-    e = np.asarray(pair_energy, dtype=float)
-    t = _BAND_DEGENERACY_TOL if tol is None else float(tol)
-    return np.abs(np.diff(e, axis=1)) < t
+    return np.abs(np.diff(pair_energy, axis=1)) < _BAND_DEGENERACY_TOL
 
 def _links_to_mask(links: np.ndarray) -> np.ndarray:
     """Per-band mask (True = band belongs to some multiplet of size > 1) from the neighbour links."""
@@ -874,8 +886,7 @@ def _pairing_templates(pair7b_basis: tuple = None) -> np.ndarray:
     stay in the (fixed-layout) gap vector but belong to no pair sector, carry no
     Cooper weight and are never populated.
     """
-    templates = np.zeros((_N_GAP_BRANCHES, _N_PAIR_COMPONENTS, _N_IRREP,
-                          2*_N_ORB, 2*_N_ORB), dtype=complex)
+    templates = np.zeros((_N_GAP_BRANCHES, _N_PAIR_COMPONENTS, _N_IRREP, 2*_N_ORB, 2*_N_ORB), dtype=complex)
     orbital_pairs = _PAIR_BLOCK_DOUBLETS
     for branch, (left, right) in enumerate(orbital_pairs):
         for comp in range(_N_PAIR_COMPONENTS):
@@ -893,11 +904,6 @@ def _pairing_templates(pair7b_basis: tuple = None) -> np.ndarray:
                     raise ValueError(f'Unsupported pair harmonic kind {kind!r}')
                 templates[branch, comp, h] = F + F.T if _IRREP_PARITY[name] < 0 else F - F.T
     return templates
-
-def _afm_time_reversal_matrix() -> np.ndarray:
-    """Antiunitary sewing matrix for AFM time reversal in the 12-state particle basis."""
-    tau_x = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=complex)
-    return np.kron(tau_x, np.kron(np.eye(3, dtype=complex), 1j * _SIGMA_Y))
 
 def _afm_covariance_residual(build_H, kpts: np.ndarray, Q: np.ndarray = None) -> Dict[str, float]:
     """Check  H(k + Q_AFM) = U_{T_Q} H(k) U_{T_Q}^dagger  for the BdG Hamiltonian.
@@ -939,7 +945,6 @@ def _degenerate_band_groups(links: np.ndarray) -> List[Tuple[Tuple[int, ...], ..
     singleton.  Two degenerate pairs separated by a False link (e.g. doublets (0,1) and
     (2,3) on the magnetic zone boundary, link(1,2) = False) are two groups, never one.
     """
-    links = np.asarray(links, dtype=bool)
     if links.ndim != 2 or links.shape[1] != _N_BAND_GAP - 1:
         raise ValueError(
             f'_degenerate_band_groups needs neighbour links of shape (n_k, {_N_BAND_GAP - 1}); got {links.shape}. '
@@ -1055,7 +1060,6 @@ def _pair_component_balanced_selection(Delta_vec: np.ndarray, n_max: int) -> np.
         if not added:
             break
     return np.sort(np.asarray(selected, dtype=int))
-
 
 def _compute_B1g_quadrupole(k_weights, Phi_irrep_k, ev, ec, kT, B1g_op):
     """
@@ -1308,6 +1312,12 @@ def _intra_doublet_kappa(H36, pairs, S_axis_full):
             _scf_log("RMFT-WARN", f"kappa_superexchange_doublets[{name}]: s_eff={s_eff:.4f} below floor {_S_EFF_FLOOR:.2f}; selected-axis Weiss κ is capped to avoid Wigner–Eckart divergence.")
     return kappa_axis, c_tensors
 
+def _spin_exchange_matrix(H36: np.ndarray, operators: np.ndarray, gram_inv: np.ndarray) -> np.ndarray:
+    H4 = np.asarray(H36).reshape(_N_ORB, _N_ORB, _N_ORB, _N_ORB)
+    h = np.einsum('aik,bjl,klij->ab', operators, operators, H4, optimize=True).real
+    J = gram_inv @ h @ gram_inv
+    return 0.5 * (J + J.T)
+
 def _cross_doublet_kappas(H36, G6, pairs, B1g_t2g):
     """
     Cross-doublet coefficient J_B1g of the Γ6↔Γ7a / Γ6↔Γ7b channels; the model multiplies it by B1g_op(i)·B1g_op(j).
@@ -1409,8 +1419,8 @@ def compute_and_log_hessian_diagnostics(target_doping: float, g_t: float, g_J: f
 
         lmin = float(eigs[0]) if eigs is not None else float('nan')
         _lmix = float(_hr.get('full_amp_min_eig', float('nan')))
-        _st5 = _hr.get('newton_step5')
-        _stmax = float(max(np.max(np.abs(_st5)) if _st5 is not None else 0.0, _hr.get('full_amp_newton_step_max', 0.0)))
+        _st_x = _hr.get('newton_step_x')
+        _stmax = float(max(np.max(np.abs(_st_x)) if _st_x is not None else 0.0, _hr.get('full_amp_newton_step_max', 0.0)))
         status = ("✓ ok (partial)" if (r['hess_ok'] and (r.get('K_full') or {}).get('partial', True)) else "✓ ok") if r['hess_ok'] else f"✗ {r['hess_why']}"
         _scf_log("HESS-DIAG", f"  {name:<10s} {r['F_bdg']:>+13.6f} {lmin:>+12.4f} {_lmix:>+13.4e} {_stmax:>11.2e} {status:>25s}" )
         if 'full_amp_channels' in _hr:
@@ -1591,13 +1601,35 @@ def _check_fs_closure(fs_pts: np.ndarray, fs_weights: np.ndarray, fs_band_idx: n
     fs_boundary_frac = np.sum(fs_weights[bdy]) / max(float(np.sum(fs_weights)), 1e-300)
     return tq_ok, perm_sw, bool(closed_sw), bool(closed_inv), bool(closed_mx), bool(closed_my), float(weight_asym), float(fs_boundary_frac)
 
-
 def _sc_gap_amplitude(res: dict) -> np.ndarray:
     if isinstance(res, dict):
         Delta_vec = res.get('Delta_vec')
         if Delta_vec is not None:
             return np.asarray(Delta_vec, dtype=complex)
     return np.zeros(_N_DELTA, dtype=complex)
+
+def _moment_gauge_projector(J: np.ndarray, rel: float = 1e-3) -> np.ndarray:
+    """Projector onto range(J) in the static-moment space.  Every Weiss field is h = J·M and the double counting is ½MᵀJM, so a moment combination in ker(J)
+    enters no Hamiltonian and no energy: it is a redundant (gauge) coordinate along which F is exactly flat.  With the interdoublet moment included, J has such a
+    null direction (|λ_J| ≲ 1e-3·max), and without this projection the Hessian shows a spurious λ_min ≈ −3e-4 eV ('saddle') that no tolerance is meant to absorb."""
+    Js = 0.5 * (np.asarray(J, dtype=float) + np.asarray(J, dtype=float).T)
+    w, V = np.linalg.eigh(Js)
+    keep = np.abs(w) > rel * max(float(np.max(np.abs(w))), 1e-300)
+    U = V[:, keep]
+    return U @ U.T
+
+def _stiffen_gauge(H: np.ndarray, P: np.ndarray) -> np.ndarray:
+    """Hessian with the gauge block replaced by a stiff positive curvature (the first len(P) coordinates are the moments; further coordinates are untouched)."""
+    H = np.asarray(H, dtype=float)
+    n = P.shape[0]
+    Hm = 0.5 * (H[:n, :n] + H[:n, :n].T)
+    ref = max(float(np.max(np.abs(np.linalg.eigvalsh(Hm)))), 1e-6)
+    out = H.copy()
+    out[:n, :n] = P @ Hm @ P + ref * (np.eye(n) - P)
+    if H.shape[0] > n:
+        out[:n, n:] = P @ H[:n, n:]
+        out[n:, :n] = H[n:, :n] @ P
+    return 0.5 * (out + out.T)
 
 def _fd_grad_hessian(F, x0: np.ndarray, eps: np.ndarray, F0: float = None, need_grad: bool = True) -> Tuple[float, Optional[np.ndarray], np.ndarray]:
     """
@@ -1608,7 +1640,7 @@ def _fd_grad_hessian(F, x0: np.ndarray, eps: np.ndarray, F0: float = None, need_
     Off-diagonal:  H[i,j] = (F(++) - F(+-) - F(-+) + F(--)) / (4 eps_i eps_j)        (4-point cross stencil)
     Gradient:      grad[i] = (F(x0+e_i) - F(x0-e_i)) / (2 eps_i)                     (shares the diagonal's Fp/Fm, no extra F-evals)
 
-    This is the single numerical core shared by compute_dF_dM_and_hessian (n=3, M-channels) and compute_hessian (n=5, M+Q+|Δ|).
+    This is the single numerical core shared by compute_dF_dM_and_hessian (n=_N_MOM, M-moments) and compute_hessian (n=_N_MOM+2, M+Q+|Δ|).
     Each caller only differs in how it builds the closure F(x) and in what it does with (grad, Hess) afterwards — the stencil arithmetic is shared.
 
     need_grad=False skips writing the gradient but costs no extra F-evaluations either way.
@@ -1688,8 +1720,8 @@ def _branch_stability_state(stability: Optional[dict]) -> str:
     return 'unstable' if any(o is False for o in oks) else 'verified' if all(o is True for o in oks) else 'unverified'
 
 def _hessian_reliability(res: dict, hess: dict, frozen: tuple = (), k_full: Optional[dict] = None, require_full_relax: bool = False) -> Tuple[bool, str]:
-    """Verdict on a converged state in its FREE subspace (`frozen` ⊂ _HESS5_NAMES: coordinates the scenario holds fixed, exempt from every curvature and gradient test; keys not computed are not tested).
-    Accepted only if: the SCF converged and is not past the AFM QCP; the 5×5 (M_c, Q, |Δ|) Hessian restricted to the free coordinates is positive and its Newton step is below tolerance in every free
+    """Verdict on a converged state in its FREE subspace (`frozen` ⊂ _HESS_NAMES: coordinates the scenario holds fixed, exempt from every curvature and gradient test; keys not computed are not tested).
+    Accepted only if: the SCF converged and is not past the AFM QCP; the (M_d, Q, |Δ|) Hessian (M_d: the _N_MOM static moments) restricted to the free coordinates is positive and its Newton step is below tolerance in every free
     coordinate; with Δ free, the per-channel and mixed (Re, Im) amplitude curvatures are positive; and, given `k_full` (mandatory with `require_full_relax`), the full-relaxation check is well defined and
     its joint (Q, M, Δ, Ξ) block (relaxed block if Q is frozen) is positive."""
     if res.get('past_qcp') and (res.get('converged') or res.get('scf_iteration_converged')):
@@ -1698,33 +1730,33 @@ def _hessian_reliability(res: dict, hess: dict, frozen: tuple = (), k_full: Opti
         return False, "not converged"
     if hess.get('error'):
         return False, "Hessian failed"
-    H5 = hess.get('hessian5')
-    if H5 is None:
+    H_x = hess.get('hessian_x')
+    if H_x is None:
         return False, "Hessian matrix missing"
-    if bad := set(frozen) - set(_HESS5_NAMES):
+    if bad := set(frozen) - set(_HESS_NAMES):
         return False, f"unknown frozen coordinate(s): {sorted(bad)}"
-    free = [i for i, n in enumerate(_HESS5_NAMES) if n not in frozen]
-    Hf = np.asarray(H5, dtype=float)[np.ix_(free, free)]
+    free = [i for i, n in enumerate(_HESS_NAMES) if n not in frozen]
+    Hf = np.asarray(H_x, dtype=float)[np.ix_(free, free)]
     Hf = 0.5 * (Hf + Hf.T)
     if free and np.linalg.eigvalsh(Hf)[0] < _HESS_NEG_TOL:
-        return False, "saddle (5×5 Hessian in free subspace)"
+        return False, "saddle ((M, Q, |Δ|) Hessian in free subspace)"
     if 'Delta' not in frozen:
         for key, label in (('min_active_channel_curvature', 'per-channel'), ('full_amp_min_eig', 'mixed amplitude/phase')):
             if hess.get(key) is not None and float(hess[key]) < _HESS_NEG_TOL:
                 return False, f"saddle ({label}: λ_min = {float(hess[key]):+.2e})"
-    tol5 = hess.get('step_tol5')
-    if free and tol5 is not None:
-        if hess.get('grad5') is not None:
-            step = _newton_step_psd(Hf, np.asarray(hess['grad5'], dtype=float)[free])
-        elif not frozen and hess.get('newton_step5') is not None:
-            step = np.asarray(hess['newton_step5'], dtype=float)
+    tol_x = hess.get('step_tol_x')
+    if free and tol_x is not None:
+        if hess.get('grad_x') is not None:
+            step = _newton_step_psd(Hf, np.asarray(hess['grad_x'], dtype=float)[free])
+        elif not frozen and hess.get('newton_step_x') is not None:
+            step = np.asarray(hess['newton_step_x'], dtype=float)
         else:
             return False, "Newton-step data missing"
         for st, i in zip(step, free):
-            if _HESS5_NAMES[i] == 'Delta' and hess.get('delta_probe_off'):
+            if _HESS_NAMES[i] == 'Delta' and hess.get('delta_probe_off'):
                 continue
-            if abs(st) > float(tol5[i]):
-                return False, f"not stationary ({_HESS5_NAMES[i]}: predicted Newton step {st:+.2e} > {float(tol5[i]):.2e})"
+            if abs(st) > float(tol_x[i]):
+                return False, f"not stationary ({_HESS_NAMES[i]}: predicted Newton step {st:+.2e} > {float(tol_x[i]):.2e})"
     elif free and frozen:
         return False, "constrained Newton-step data missing"
     if 'Delta' not in frozen and float(hess.get('full_amp_newton_step_max', 0.0)) > float(hess.get('full_amp_step_tol', float('inf'))):
@@ -1848,7 +1880,6 @@ def _mbz_deduplication(k_all: np.ndarray, Emin: np.ndarray, kT: float, k_weights
     w_mbz = 2.0 * k_weights * mbz_mask_k.astype(float)
     return w_mbz[:, None, None]
 
-
 def _pairing_basis_matrix(kx: np.ndarray, ky: np.ndarray) -> np.ndarray:
     """(len(kx), _N_IRREP) matrix stacking every basis form factor at each k-point, in _IRREP_NAMES order."""
     return np.stack([_IRREP_FF[name](kx, ky) for name in _IRREP_NAMES], axis=1)
@@ -1864,7 +1895,6 @@ def _is_nnn_bond(name: str) -> bool:
     """Diagonal (1,1) / axial (2,0) bond: even lattice parity, so it connects sites of the SAME sublattice (A–A / B–B block).
     The same-sublattice NNN / 3NN bonds also carry a TRW, but with a smaller amplitude (κ_nnn ≈ (t'/t)²·κ_NN) and in the A–A / B–B diagonal blocks"""
     return _IRREP_KIND[name] in ('nnn_diag', 'nnn_axis')
-
 
 def _gutzwiller_irrep_vector(g_Delta_s: float, g_Delta_bond: float, g_Delta_nnn: float) -> np.ndarray:
     """
@@ -1885,26 +1915,81 @@ def _gutzwiller_irrep_vector(g_Delta_s: float, g_Delta_bond: float, g_Delta_nnn:
 
 def _block_bond_gutzwiller(branch: int, g_Delta_s: float, g_Delta_ad: float, g_Delta_bd: float) -> float:
     """Bond-type Gutzwiller factor of orbital pair block `branch`."""
-    delta = (0.0, float(g_Delta_ad) - float(g_Delta_s), float(g_Delta_bd) - float(g_Delta_s))
-    left, right = _PAIR_BLOCK_DOUBLETS[int(branch)]
-    d = delta[left] if abs(delta[left]) >= abs(delta[right]) else delta[right]
-    return float(g_Delta_s) + d
-
-def _block_gutzwiller_irrep_vector(branch: int, g_Delta_s: float, g_Delta_ad: float, g_Delta_bd: float, g_t: float) -> np.ndarray:
-    """Per-harmonic Gutzwiller vector (length _N_IRREP) of orbital pair block `branch`."""
-    return _gutzwiller_irrep_vector(g_Delta_s, _block_bond_gutzwiller(branch, g_Delta_s, g_Delta_ad, g_Delta_bd), g_t)
+    z = np.array([
+        np.sqrt(g_Delta_s),
+        g_Delta_ad / np.sqrt(g_Delta_s),
+        g_Delta_bd / np.sqrt(g_Delta_s),
+    ])
+    left, right = _PAIR_BLOCK_DOUBLETS[branch]
+    return float(z[left] * z[right])
 
 def _block_gutzwiller_branch_vectors(g_Delta_s: float, g_Delta_ad: float, g_Delta_bd: float, g_t: float) -> np.ndarray:
     """(N_branch, N_branch_irrep): the block vectors tiled over the four Kramers-matrix components."""
-    return np.stack([np.tile(_block_gutzwiller_irrep_vector(b, g_Delta_s, g_Delta_ad, g_Delta_bd, g_t), _N_PAIR_COMPONENTS)
+    return np.stack([np.tile(_gutzwiller_irrep_vector(g_Delta_s, _block_bond_gutzwiller(b, g_Delta_s, g_Delta_ad, g_Delta_bd), g_t), _N_PAIR_COMPONENTS)
                      for b in range(_N_GAP_BRANCHES)])
 
+def _moriya_damp_matrix(chi: np.ndarray, operator_gram: np.ndarray, Gamma: float, n_spin: Optional[int] = None) -> np.ndarray:
+    """Apply a scalar Moriya mass in an orthonormal spin-operator basis.
+
+    `chi` may contain only the spin block or the joint (spin,Q) block.  The
+    operator Gram matrix fixes the metric of the 12 spin-transition channels;
+    the Q coordinate, when present, is left in its own physical normalization.
+    The Woodbury form updates spin–Q cross-correlations and χ_QQ consistently.
+    """
+    out = np.asarray(chi, dtype=float)
+    out = 0.5 * (out + out.T)
+    gram = np.asarray(operator_gram, dtype=float)
+    n = gram.shape[0] if n_spin is None else int(n_spin)
+    if gram.shape != (n, n) or out.shape[0] not in (n, n + 1) or out.shape[0] != out.shape[1]:
+        raise ValueError('Moriya damping received incompatible susceptibility/Gram dimensions')
+    if Gamma <= 0.0:
+        return out
+
+    ge, gv = np.linalg.eigh(0.5 * (gram + gram.T))
+    gmax = max(float(np.max(ge, initial=0.0)), 1.0)
+    keep = ge > 1e-12 * gmax
+    if int(np.sum(keep)) != n:
+        raise RuntimeError(
+            f'RPA spin-operator Gram matrix is rank deficient ({int(np.sum(keep))}/{n}); '
+            'cannot define a basis-independent Moriya damping'
+        )
+    g_sqrt = (gv * np.sqrt(ge)) @ gv.T
+    g_inv_sqrt = (gv * (1.0 / np.sqrt(ge))) @ gv.T
+
+    # Transform all spin rows/columns to the orthonormal operator basis.
+    T = np.eye(out.shape[0], dtype=float)
+    Ti = np.eye(out.shape[0], dtype=float)
+    T[:n, :n] = g_inv_sqrt
+    Ti[:n, :n] = g_sqrt
+    chi_o = T @ out @ T.T
+    chi_o = 0.5 * (chi_o + chi_o.T)
+
+    # χ -> χ - χP(Γ⁻¹I + PᵀχP)⁻¹Pᵀχ.  For a spin-only block this is
+    # exactly χ(1+Γχ)⁻¹; for (spin,Q), it also dresses χ_spin,Q and χ_QQ.
+    chi_ss = chi_o[:n, :n]
+    resolvent = np.eye(n, dtype=float) / float(Gamma) + chi_ss
+    cross = chi_o[:, :n]
+    try:
+        correction = cross @ np.linalg.solve(resolvent, cross.T)
+    except np.linalg.LinAlgError:
+        correction = cross @ np.linalg.pinv(resolvent, rcond=1e-12) @ cross.T
+    chi_damped_o = 0.5 * ((chi_o - correction) + (chi_o - correction).T)
+    chi_damped = Ti @ chi_damped_o @ Ti.T
+    return 0.5 * (chi_damped + chi_damped.T)
+
 def _m2_weighted_J(J_q: np.ndarray, M: np.ndarray) -> float:
-    w = M ** 2
-    if (not np.all(np.isfinite(w))) or float(np.max(np.abs(M))) < 1e-12:
-        w = np.zeros_like(w)
+    J = np.asarray(J_q, dtype=float)
+    m = np.asarray(M, dtype=float)
+    if J.ndim == 2:
+        den = float(m @ m)
+        if den < 1e-24:
+            return float(np.max(np.linalg.eigvalsh(0.5 * (J + J.T))))
+        return float(m @ (0.5 * (J + J.T)) @ m / den)
+    w = m ** 2
+    if (not np.all(np.isfinite(w))) or float(np.max(np.abs(m))) < 1e-12:
+        w = np.zeros_like(m)
         w[0] = 1.0
-    return float(np.average(np.asarray(J_q, dtype=float), weights=w))
+    return float(np.average(J, weights=w))
 
 def _sector_basis_transforms(D: np.ndarray, g_t: float, g_Delta_s: float, g_Delta_d: float, V_JT_corr: float, vertex_cache: Optional[dict], branch: int = 0) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -2049,15 +2134,11 @@ def _q_active_weight(Delta_vec: np.ndarray) -> float:
 
 def _gram_factors(S, rcond=_GRAM_RCOND):
     """Rank-revealing Hermitian Gram decomposition."""
-    S = np.asarray(S, dtype=complex)
     S = 0.5 * (S + S.conj().T)
     eig, U = np.linalg.eigh(S)
-    if eig.size == 0:
-        Z = np.zeros_like(S)
-        return Z, Z.copy(), Z.copy(), 0, float('inf')
     scale = max(float(eig[-1]), 1e-300)
     keep = eig > rcond * scale
-    if not np.any(keep):
+    if not np.any(keep) or eig.size == 0:
         Z = np.zeros_like(S)
         return Z, Z.copy(), Z.copy(), 0, float('inf')
     Uk, sk = U[:, keep], eig[keep]
@@ -2073,10 +2154,6 @@ def _fixed_orbital_cooper_gram(frame_k: np.ndarray, frame_m: np.ndarray, xi_k: n
     (_PAIR_BLOCK_DOUBLETS) separate; the returned leading axis indexes those
     (4 Kramers matrices x 66 harmonics)-dimensional blocks.
     """
-    nk = len(k_weights)
-    templates = np.asarray(templates, dtype=complex)
-    if templates.shape != (_N_GAP_BRANCHES, _N_PAIR_COMPONENTS, _N_IRREP, 2*_N_ORB, 2*_N_ORB):
-        raise ValueError(f'fixed-orbital pair templates have the wrong shape: {templates.shape}')
     core_keys = tuple(dict.fromkeys((_IRREP_KIND[n], _IRREP_PARITY[n]) for n in _IRREP_NAMES))
     core_index = np.asarray([core_keys.index((_IRREP_KIND[n], _IRREP_PARITY[n])) for n in _IRREP_NAMES], dtype=int)
     core_templates = np.empty((_N_GAP_BRANCHES, _N_PAIR_COMPONENTS, len(core_keys), 2*_N_ORB, 2*_N_ORB), dtype=complex)
@@ -2140,9 +2217,8 @@ def _fixed_orbital_cooper_gram(frame_k: np.ndarray, frame_m: np.ndarray, xi_k: n
 def _full_bz_pair_cooper_gram(frame_k: np.ndarray, frame_m: np.ndarray, xi_k: np.ndarray, xi_minus: np.ndarray, degenerate_link_k: np.ndarray, degenerate_link_minus_k: np.ndarray, templates: np.ndarray, Phi_irrep_k: np.ndarray, k_weights: np.ndarray, kT: float) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Full-BZ Cooper metric on the common fixed-orbital gap basis.
 
-    Every ordered pair of complete signed-energy multiplet subspaces at k and
-    -k enters; no isolated rank-2 seed, gauge choice or unresolved-pair weight
-    is discarded.
+    Every ordered pair of complete signed-energy multiplet subspaces at k and -k enters;
+    no isolated rank-2 seed, gauge choice or unresolved-pair weight is discarded.
     """
     N_full, defect = _fixed_orbital_cooper_gram(frame_k, frame_m, xi_k, xi_minus, degenerate_link_k, degenerate_link_minus_k, templates, Phi_irrep_k, k_weights, float(kT))
     if defect > 2e-6:
@@ -2152,9 +2228,6 @@ def _full_bz_pair_cooper_gram(frame_k: np.ndarray, frame_m: np.ndarray, xi_k: np
     for branch in range(_N_GAP_BRANCHES):
         block = 0.5 * (N_full[branch] + N_full[branch].conj().T)
         ev, U = np.linalg.eigh(block)
-        scale = max(float(ev[-1]), 1e-300)
-        if float(ev[0]) < -1e-9 * scale:
-            raise RuntimeError(f'fixed-orbital Cooper metric branch {branch} is not PSD (lambda_min/lambda_max={ev[0]/scale:.3e})')
         if np.any(ev < 0.0):
             block = (U * np.maximum(ev, 0.0)) @ U.conj().T
             N_full[branch] = 0.5 * (block + block.conj().T)
@@ -2170,24 +2243,16 @@ def _full_bz_pair_cooper_gram(frame_k: np.ndarray, frame_m: np.ndarray, xi_k: np
                     'degenerate_pair_rows': int(np.sum(np.any(degenerate_link_k | degenerate_link_minus_k, axis=1))),
                     'degenerate_cooper_weight_fraction': 0.0, 'multiplet_support_measure_zero': True}
 
-def _physical_metric_vertex(S: np.ndarray, W: np.ndarray, N: np.ndarray, rcond: float = _GRAM_RCOND) -> Tuple[np.ndarray, Dict[str, Any]]:
+def _physical_metric_vertex(S: np.ndarray, W: np.ndarray, N: np.ndarray, rcond: float = _GRAM_RCOND) -> np.ndarray:
     """Hermitian FS vertex regularised in the full-zone fixed-orbital Cooper metric."""
-    if not (np.all(np.isfinite(S)) and np.all(np.isfinite(W)) and np.all(np.isfinite(N))):
-        raise ValueError('non-finite entry in FS Gram, projected vertex, or physical Cooper metric')
     S = 0.5 * (np.asarray(S, dtype=complex) + np.asarray(S, dtype=complex).conj().T)
     W = 0.5 * (np.asarray(W, dtype=complex) + np.asarray(W, dtype=complex).conj().T)
     N = 0.5 * (np.asarray(N, dtype=complex) + np.asarray(N, dtype=complex).conj().T)
-    n = len(S)
-    zero = np.zeros((n, n), dtype=complex)
-    if n == 0:
-        return zero, {'offshell_rank': 0, 'offshell_cond': float('inf'), 'effective_rank': 0, 'effective_cond': float('inf')}
     ne, NU = np.linalg.eigh(N)
     nmax = max(float(ne[-1]), 1e-300)
-    if float(ne[0]) < -1e-9 * nmax:
-        raise RuntimeError(f'full-BZ Cooper metric is not PSD (lambda_min/lambda_max={ne[0]/nmax:.3e})')
     n_keep = ne > rcond * nmax
     if not np.any(n_keep):
-        return zero, {'offshell_rank': 0, 'offshell_cond': float('inf'), 'effective_rank': 0, 'effective_cond': float('inf')}
+        return np.zeros((len(S), len(S)), dtype=complex)
     Uk, nk = NU[:, n_keep], ne[n_keep]
     N_inv_sqrt = (Uk / np.sqrt(nk)) @ Uk.conj().T
     N_inv_sqrt = 0.5 * (N_inv_sqrt + N_inv_sqrt.conj().T)
@@ -2196,17 +2261,13 @@ def _physical_metric_vertex(S: np.ndarray, W: np.ndarray, N: np.ndarray, rcond: 
     se, SU = np.linalg.eigh(S_white)
     smax = max(float(se[-1]), 1e-300)
     s_keep = se > max(float(rcond), float(_OFFSHELL_FS_SUPPORT_MIN)) * smax
-    n_rank, n_cond = int(np.sum(n_keep)), float(nk[-1] / nk[0])
-    if not np.any(s_keep):
-        return zero, {'offshell_rank': n_rank, 'offshell_cond': n_cond, 'effective_rank': 0, 'effective_cond': float('inf')}
     sk = se[s_keep]
     Y = N_inv_sqrt @ SU[:, s_keep]
     W_white = Y.conj().T @ W @ Y
     W_white /= sk[:, None] * sk[None, :]
     V = Y @ W_white @ Y.conj().T
     V = 0.5 * (V + V.conj().T)
-    return V, {'offshell_rank': n_rank, 'offshell_cond': n_cond,
-               'effective_rank': int(np.sum(s_keep)), 'effective_cond': float(sk[-1] / sk[0])}
+    return V
 
 def _basis(d):
     """Columns [up, dn] of a Kramers doublet as a 6×2 matrix."""
@@ -2360,11 +2421,17 @@ class ModelParams:
         self.sz_op = np.array([d[s] for d in doublets for s in ('sz_up', 'sz_dn')], dtype=float)
 
         # ── 5. Doublet-projected spin operators S_x, S_y, S_z in the ordered Γ6⊕Γ7a⊕Γ7b basis ───
-        # The exchange couples per doublet (J_A1g_diag[c] uniform inside a Kramers pair), so only the INTRA-doublet 2×2 blocks of the spin operator enter the Weiss field.
-        # For S_z the block-diagonal projection is diag(sz_op) exactly (the doublet basis is the S_z eigenbasis inside each doublet).
-        self.S_ops   = {}
+        # The static AFM ansatz carries _N_MOM physical moments along M_axis: the three intradoublet
+        # moments (Γ6, Γ7a, Γ7b) AND the interdoublet spin S^{M_axis}. Their full _N_MOM×_N_MOM
+        # exchange matrix is obtained by projecting the 12-channel RPA tensor onto these physical-spin
+        # operators (exchange_weiss_tensor). The interdoublet moment must be a static order parameter
+        # because the RPA softens in a direction that mixes τ^{M_axis}(Γ6) with S^{M_axis}_inter —
+        # a direction the intradoublet moments alone cannot represent. The remaining interdoublet
+        # components (transverse to M_axis) stay dynamic RPA/cluster channels.
+        self.S_ops, self.S_ops_full = {}, {}
         for _ax, _Sf in _S_FULL.items():
-            _S6  = U_ord.conj().T @ _Sf @ U_ord
+            _S6 = U_ord.conj().T @ _Sf @ U_ord
+            self.S_ops_full[_ax] = 0.5 * (_S6 + _S6.conj().T)
             _blk = np.zeros((_N_ORB, _N_ORB), dtype=complex)
             for _idx in _CHANNEL_ORB_IDX:
                 _blk[np.ix_(_idx, _idx)] = _S6[np.ix_(_idx, _idx)]
@@ -2380,6 +2447,30 @@ class ModelParams:
             for _idx in _CHANNEL_ORB_IDX:
                 _tau[np.ix_(_idx, _idx)] = 0.5 * _sigma
             self.Tau_ops[_ax] = _tau
+
+        self.S_ops_inter = {}
+        for _ax in _SPIN_AXES:
+            _s_inter = self.S_ops_full[_ax].copy()
+            for _idx in _CHANNEL_ORB_IDX:
+                _s_inter[np.ix_(_idx, _idx)] = 0.0
+            self.S_ops_inter[_ax] = _s_inter
+        _tau_exchange_ops = []
+        for _ax in _SPIN_AXES:
+            for _idx in _CHANNEL_ORB_IDX:
+                _op = np.zeros((_N_ORB, _N_ORB), dtype=complex)
+                _op[np.ix_(_idx, _idx)] = self.Tau_ops[_ax][np.ix_(_idx, _idx)]
+                _tau_exchange_ops.append(_op)
+        # Static order-parameter operators O_d (d = Γ6, Γ7a, Γ7b: the S_axis block of that doublet; d = _I_M_INT: the interdoublet S^{M_axis}).
+        # ⟨O_d⟩_stag = M_d and the Weiss field is Σ_d h_d O_d with h = J_weiss·M — the single definition shared by the Hamiltonian, the Nambu vertices and the exchange projection.
+        self.M_ops = np.zeros((_N_MOM, _N_ORB, _N_ORB), dtype=complex)
+        for _c, _idx in enumerate(_CHANNEL_ORB_IDX):
+            self.M_ops[_c][np.ix_(_idx, _idx)] = self.S_axis_op[np.ix_(_idx, _idx)]
+        self.M_ops[_I_M_INT] = self.S_ops_inter[self.M_axis]
+        self.spin_exchange_ops = np.concatenate((np.stack(_tau_exchange_ops), np.stack([self.S_ops_inter[ax] for ax in _SPIN_AXES])))
+        self.spin_exchange_ops_ed = np.stack([U_ord @ _op @ U_ord.conj().T for _op in self.spin_exchange_ops])
+        _spin_gram = np.einsum('aij,bji->ab', self.spin_exchange_ops, self.spin_exchange_ops).real
+        self.spin_exchange_gram = 0.5 * (_spin_gram + _spin_gram.T)
+        self.spin_exchange_gram_inv = np.linalg.pinv(self.spin_exchange_gram, rcond=1e-12)
 
         if any(d['sz_up'] * d['sz_dn'] >= 0 for d in doublets):
             _scf_log("RMFT-WARN",
@@ -2501,11 +2592,7 @@ class ModelParams:
         return g_t, g_J
     
     def _cluster_kappas(self, Q: float) -> np.ndarray:
-        """Flattened [κ_axis,x (3), κ_axis,y (3), c_x (3×3 per doublet), c_y (3×3 per doublet), cross_x, cross_y].
-
-        The κ_axis scalars preserve the physical Néel-axis Weiss convention;
-        c_x/c_y retain the complete effective Kramers-pseudospin exchange tensor.
-        """
+        """Flattened Weiss κ, three intradoublet c tensors, B1g cross terms, then the x/y 12×12 spin-transition tensors."""
         def _refvec(u_local, u_offset, v_local, v_offset):
             u = np.zeros(n_sp, dtype=complex); u[u_offset:u_offset + 6] = u_local
             v = np.zeros(n_sp, dtype=complex); v[v_offset:v_offset + 6] = v_local
@@ -2559,8 +2646,9 @@ class ModelParams:
             out[ax] = (
                 *_intra_doublet_kappa(H36, c['pairs'], _S_FULL[self.M_axis]),
                 _cross_doublet_kappas(H36, c['G6'], [(c['pairs'][1][1], '7a'), (c['pairs'][2][1], '7b')], c['B1g']),
+                _spin_exchange_matrix(H36, self.spin_exchange_ops_ed, self.spin_exchange_gram_inv),
             )
-        return np.concatenate((out['x'][0], out['y'][0], out['x'][1].ravel(), out['y'][1].ravel(), out['x'][2], out['y'][2]))
+        return np.concatenate((out['x'][0], out['y'][0], out['x'][1].ravel(), out['y'][1].ravel(), out['x'][2], out['y'][2], out['x'][3].ravel(), out['y'][3].ravel()))
 
     def _kappa_Q(self, Q: float) -> np.ndarray:
         """Tensor-valued c(Q), with direction-specific continuation outside the ED grid.
@@ -2612,46 +2700,71 @@ class ModelParams:
                 d_edge = _BOND_LENGTH_D0 - side * Qe
                 exponent = float(np.clip(side * d_edge * kp[i] / k[i], 0.0, 4.0 * _HOP_PI_DIST_EXP))
             out[i] *= ((_BOND_LENGTH_D0 - side * Qe) / (_BOND_LENGTH_D0 - side * Q)) ** exponent
+
+        for bond_idx, side in enumerate((+1.0, -1.0)):
+            lo = 64 + bond_idx * _N_RPA_SPIN_CHANNELS**2
+            hi = lo + _N_RPA_SPIN_CHANNELS**2
+            C = k[lo:hi].reshape(_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS)
+            dC = kp[lo:hi].reshape(_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS)
+            norm2 = float(np.vdot(C, C).real)
+            exponent = 0.0 if norm2 <= 1e-24 else float(np.clip(side * (_BOND_LENGTH_D0 - side * Qe) * np.vdot(C, dC).real / norm2, 0.0, 4.0 * _HOP_PI_DIST_EXP))
+            out[lo:hi] *= ((_BOND_LENGTH_D0 - side * Qe) / (_BOND_LENGTH_D0 - side * Q)) ** exponent
         return out
 
-    def exchange_tensors(self, Q: float, g_J: float) -> Tuple[np.ndarray, np.ndarray]:
-        """The exact plaquette and pairing RPA use the full pseudospin exchange tensors J̃x/y = 4 g_J c_x/y for τ=σ/2."""
+    def exchange_tensors_rpa(self, Q: float, g_J: float) -> Tuple[np.ndarray, np.ndarray]:
+        """Full 12×12 exchange in the (τx,y,z per doublet, Sx,y,z interdoublet) basis."""
         k = self._kappa_Q(Q)
-        return 4.0 * g_J * k[6:33].reshape(_N_PAIR_SECTORS, 3, 3), 4.0 * g_J * k[33:60].reshape(_N_PAIR_SECTORS, 3, 3)
+        n2 = _N_RPA_SPIN_CHANNELS**2
+        return g_J * k[64:64+n2].reshape(_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS), g_J * k[64+n2:64+2*n2].reshape(_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS)
+
+    def exchange_weiss_tensor(self, Q: float, g_J: float, axis: Optional[str] = None) -> np.ndarray:
+        """_N_MOM×_N_MOM exchange tensor of the static moments M (Γ6, Γ7a, Γ7b intradoublet S^{axis}, interdoublet S^{axis}): the 12-channel RPA tensor projected onto the physical-spin operators (B = their expansion in the 12 exchange operators)."""
+        axis = self.M_axis if axis is None else str(axis)
+        Jx, Jy = self.exchange_tensors_rpa(Q, g_J)
+        B = np.zeros((_N_RPA_SPIN_CHANNELS, _N_MOM), dtype=float)
+        for c, idx in enumerate(_CHANNEL_ORB_IDX):
+            block = self.S_ops[axis][np.ix_(idx, idx)]
+            for a, sigma in enumerate((_SIGMA_X, _SIGMA_Y, _SIGMA_Z)):
+                B[3 * a + c, c] = float(np.real(np.trace(sigma @ block)))
+        B[_N_SPIN_CHANNELS + _SPIN_AXES.index(axis), _I_M_INT] = 1.0     # S_inter^{axis} IS one of the 12 exchange operators
+        G = self.spin_exchange_gram
+        GS = B.T @ G @ B
+        GS_inv = np.linalg.pinv(GS, rcond=1e-12)
+        Jphys = GS_inv @ (B.T @ G @ (0.5 * (Jx + Jy)) @ G @ B) @ GS_inv
+        return 0.5 * (Jphys + Jphys.T)
 
     def exchange_channels(self, Q: float, g_J: float) -> Tuple[np.ndarray, np.ndarray]:
-        """Physical selected-Néel-axis Weiss couplings and B1g cross-doublet couplings.
-        The x/y mean is used only for the homogeneous AFM Weiss field.
+        """Diagonal compatibility view of the full physical-spin Weiss tensor, plus the two B1g cross-doublet couplings.
         """
+        J_weiss = self.exchange_weiss_tensor(Q, g_J, self.M_axis)
         k = self._kappa_Q(Q)
-        J_axis_avg = 0.5 * g_J * (k[:3] + k[3:6])
         J_B1g_scalar = 0.5 * g_J * (k[60:62] - k[62:64])
-        return np.repeat(J_axis_avg, 2), J_B1g_scalar
+        return np.repeat(np.diag(J_weiss)[:_N_PAIR_SECTORS], 2), J_B1g_scalar
 
     def _exchange_J_q(self, Q: float, g_J: float, qx: float, qy: float) -> np.ndarray:
         """
-        Channel extraction AND momentum evaluation of the A1g exchange coupling
-        Both forms are evaluated by the same NN + 2nd-NN + 3rd-NN momentum sum, tied to the single-bond NN
-        value J1 = J_A1g_diag[c] via the same t²-superexchange scaling that already governs J1's own Q-dependence:
+        Momentum-dependent full 3×3 physical-spin exchange matrix.  The same
+        NN + 2nd-NN + 3rd-NN shell factor multiplies the projected single-bond
+        Weiss tensor:
 
-            J_c(q) = J_A1g_diag[c] · [ −2·(cos qx + cos qy) − 4·(J2/J1)·cos qx·cos qy − 2·(J3/J1)·(cos 2qx + cos 2qy) ]
+            J(q) = J_bond · [ −2·(cos qx + cos qy) − 4·(J2/J1)·cos qx·cos qy − 2·(J3/J1)·(cos 2qx + cos 2qy) ]
 
         with J2/J1 = (t'/t)², J3/J1 = (t''/t)². Special points:
 
-            q = (π,π):  J_c(q) = Z_afm_eff · J_A1g_diag[c]
+            q = (π,π):  J(q) = Z_afm_eff · J_bond
                         (AFM peak; Z_afm_eff = Z·(1 − t'²/t² − t''²/t²))
-            q = (0,0):  J_c(q) = −(4 + 4·J2/J1 + 4·J3/J1) · J_A1g_diag[c] < 0
+            q = (0,0):  J(q) = −(4 + 4·J2/J1 + 4·J3/J1) · J_bond
                         (ferro/uniform channel is exchange-SUPPRESSED)
         """
-        # Per-orbital (Kramers-doubled) A1g exchange, or already-extracted per-channel exchange.
-        J_A1g_diag, _ = self.exchange_channels(Q, g_J)
+        # The same shell factor multiplies the complete physical-spin tensor.
+        J_A1g = self.exchange_weiss_tensor(Q, g_J, self.M_axis)
         cqx  = np.cos(qx)
         cqy  = np.cos(qy)
         shell_nn  = -2.0 * (cqx + cqy)
         shell_2nn = -4.0 * cqx * cqy
         shell_3nn = -2.0 * (np.cos(2.0 * qx) + np.cos(2.0 * qy))
         scale = shell_nn + self.J2_over_J1 * shell_2nn + self.J3_over_J1 * shell_3nn
-        return np.asarray(J_A1g_diag, dtype=float)[0::2] * scale
+        return np.asarray(J_A1g, dtype=float) * scale
 
     def effective_hopping_anisotropic(self, Q: float) -> Tuple[float, float]:
         """
@@ -2765,7 +2878,7 @@ class RMFT_Solver:
             out[3*_N_ORB:_N_BDG, 3*_N_ORB:_N_BDG] = d
             return out
 
-        # Full Kramers-pseudospin τ=σ/2 vertices for the nine-channel Heisenberg RPA.
+        # Nine intradoublet pseudospin and three interdoublet physical-spin vertices.
         self.Tau_nambu_channels = {}
         for ax in _SPIN_AXES:
             uniform_ch = []
@@ -2777,18 +2890,15 @@ class RMFT_Solver:
         self.Taux_nambu_channels = self.Tau_nambu_channels['x']
         self.Tauy_nambu_channels = self.Tau_nambu_channels['y']
         self.Tauz_nambu_channels = self.Tau_nambu_channels['z']
+        self.S_inter_nambu = {ax: _nambu_blocks(self.p.S_ops_inter[ax], self.p.S_ops_inter[ax], -self.p.S_ops_inter[ax].T, -self.p.S_ops_inter[ax].T) for ax in _SPIN_AXES}
 
-        # Physical selected-axis Nambu vertices are retained for M diagnostics;
-        # these are deliberately NOT used for the Heisenberg pseudospin RPA.
-        S_axis_ch = []
-        for idx in _CHANNEL_ORB_IDX:
-            Sc = np.zeros((_N_ORB, _N_ORB), dtype=complex)
-            Sc[np.ix_(idx, idx)] = self.S_axis_op[np.ix_(idx, idx)]
-            S_axis_ch.append(Sc)
-        self.Sz_nambu_channels_axis = [_nambu_blocks(S, S, -S.T, -S.T) for S in S_axis_ch]
-        self.Sz_stag_nambu_channels = [_nambu_blocks(S, -S, -S.T, S.T) for S in S_axis_ch]
+        # Staggered Nambu vertices of the _N_MOM static order parameters (the observables of M); deliberately NOT used for the Heisenberg pseudospin RPA.
+        self.M_stag_nambu_channels = [_nambu_blocks(O, -O, -O.T, O.T) for O in self.p.M_ops]
+        # Intradoublet part only (diagnostics: uniform vertex and the total staggered S^{M_axis} of the incommensurability scan).
+        self.Sz_nambu_channels_axis = [_nambu_blocks(O, O, -O.T, -O.T) for O in self.p.M_ops[:_N_PAIR_SECTORS]]
+        self.Sz_stag_nambu_channels = self.M_stag_nambu_channels[:_N_PAIR_SECTORS]
         self._S_stag_nambu_total = sum(self.Sz_stag_nambu_channels)
-        self._chi_MA_buf = None  # chunked (10, <=128, 24, 24) band-basis vertex buffer
+        self._chi_MA_buf = None  # chunked band-basis vertex buffer
 
     def _get_vbdg(self) -> 'VectorizedBdG':
         if self._vbdg is None:
@@ -2899,8 +3009,7 @@ class RMFT_Solver:
         s._reset_transient_state()
         return s
 
-
-    def build_local_hamiltonian_for_bdg(self, sign_M: float, M: np.ndarray, J_A1g_per_channel: np.ndarray, mu: float, Z: float) -> np.ndarray:
+    def build_local_hamiltonian_for_bdg(self, sign_M: float, M: np.ndarray, J_weiss: np.ndarray, mu: float, Z: float) -> np.ndarray:
         """
         Local 6×6 BdG Hamiltonian for one sublattice, basis [6↑, 6↓, 7ₐ↑, 7ₐ↓, 7ᵦ↑, 7ᵦ↓] — full 3 Kramers-doublet manifold, no downfolding. sign_M = ±1 for sublattices A/B (staggered AFM).
 
@@ -2908,10 +3017,10 @@ class RMFT_Solver:
           1. Chemical potential −μ (all six states — Γ7b is a genuine dynamical band, not a frozen core level,
              so its occupation responds to μ exactly like Γ6/Γ7a; this is what lets Γ6/Γ7a bands rise to, or past, Γ7b's level without any special-casing).
           2. Crystal field splitting: Δ_CF on Γ₇ₐ, Δ_CF+g7split on Γ₇ᵦ.
-          3. Longitudinal (diagonal) AFM Weiss field from J_A1g: this is purely diagonal (spin-preserving). It shifts the orbital energies of all three doublets,
-             weighted by each one's own <Sz> (sz_op) — so the large-|μz| Γ7b state always participates in the AFM physics, regardless of how weak its JT (B1g) matrix elements happen to be.
-             J_A1g_diag is DIFFERENT for each channel (Γ6/Γ7a/Γ7b), a single common M cannot be simultaneously (i) the parameter of the actual Weiss space AND (ii) the exact self-consistent
-             fixed point of the unweighted Sz_stag-observable on all three channels. However, with a separate M_c per channel, this is EXACTLY true based on the Hellmann-Feynman identity
+          3. Physical-spin Weiss field from the full _N_MOM×_N_MOM moment-space exchange
+             tensor: h_c = Σ_d J_cd M_d.  Each intradoublet channel couples to its own
+             physical S_axis block, the last one to the interdoublet S^{M_axis}, while
+             off-diagonal J_cd transfers the static Weiss field between them.
         """
         H = np.zeros((_N_ORB, _N_ORB), dtype=complex)
 
@@ -2921,14 +3030,22 @@ class RMFT_Solver:
         H[4, 4] += self.p.Delta_CF + self.p.g7split
         H[5, 5] += self.p.Delta_CF + self.p.g7split
 
-        M6 = np.repeat(M, 2)            # (6,) # all chanels carrying its own Weiss space for the 2 orbitals of the corresponding Kramers doublet.
-        if self._axis_is_z:
-            h_J_unit = Z * J_A1g_per_channel * self.sz_op         # (6,)
-            H -= np.diag(sign_M * h_J_unit * M6)
+        J_in = np.asarray(J_weiss, dtype=float)
+        M_in = np.asarray(M, dtype=float)
+        if J_in.shape == (_N_MOM, _N_MOM):
+            # Full moment-space Weiss field: h_c = Σ_d J_cd M_d.
+            if M_in.shape != (_N_MOM,):
+                raise ValueError(f'M must have {_N_MOM} components {_MOM_NAMES}, got shape {M_in.shape}')
+            h_channel = J_in @ M_in
         else:
-            # Weiss field along x / y.  The coupling J_c·M_c is uniform inside each Kramers pair, so  diag(J·M) commutes with the block-diagonal S_axis and the term stays Hermitian.
-            _s_op = {'x': self.Sx_op, 'y': self.Sy_op, 'z': self.Sz_op}[self.p.M_axis]
-            H = H - sign_M * Z * (np.diag(np.asarray(J_A1g_per_channel, dtype=float) * M6) @ _s_op)
+            # Backward-compatible diagonal input for external callers (intradoublet channels only).
+            J_diag = J_in.reshape(-1)[0::2]
+            if J_diag.size != _N_PAIR_SECTORS:
+                raise ValueError(f'Weiss coupling must be a {_N_MOM}×{_N_MOM} matrix or six repeated diagonal entries')
+            h_channel = np.zeros(_N_MOM, dtype=float)
+            h_channel[:_N_PAIR_SECTORS] = J_diag * M_in[:_N_PAIR_SECTORS]
+        H_weiss = np.einsum('d,dij->ij', h_channel, self.p.M_ops)
+        H -= sign_M * Z * H_weiss
         return H
 
     def _calc_dHdQ(self, M: np.ndarray, Q: float, Quad67: np.ndarray, mu: float, g_t: float, g_J: float) -> np.ndarray:
@@ -2963,11 +3080,14 @@ class RMFT_Solver:
         beta_p2, beta_m2 = _beta_at(Q + 2.0 * eps_beta), _beta_at(Q - 2.0 * eps_beta)
         dbeta_dQ = (beta_m2 - 8.0 * beta_m1 + 8.0 * beta_p1 - beta_p2) / (12.0 * eps_beta)
 
-        J_A1g, J_B1g_2ch = self.p.exchange_channels(Q, g_J)
-        J_A1g_p1, J_B1g_p1 = self.p.exchange_channels(Q + eps_beta, g_J)
-        J_A1g_m1, J_B1g_m1 = self.p.exchange_channels(Q - eps_beta, g_J)
-        J_A1g_p2, J_B1g_p2 = self.p.exchange_channels(Q + 2.0 * eps_beta, g_J)
-        J_A1g_m2, J_B1g_m2 = self.p.exchange_channels(Q - 2.0 * eps_beta, g_J)
+        J_A1g_p1 = self.p.exchange_weiss_tensor(Q + eps_beta, g_J, self.p.M_axis)
+        J_A1g_m1 = self.p.exchange_weiss_tensor(Q - eps_beta, g_J, self.p.M_axis)
+        J_A1g_p2 = self.p.exchange_weiss_tensor(Q + 2.0 * eps_beta, g_J, self.p.M_axis)
+        J_A1g_m2 = self.p.exchange_weiss_tensor(Q - 2.0 * eps_beta, g_J, self.p.M_axis)
+        _, J_B1g_p1 = self.p.exchange_channels(Q + eps_beta, g_J)
+        _, J_B1g_m1 = self.p.exchange_channels(Q - eps_beta, g_J)
+        _, J_B1g_p2 = self.p.exchange_channels(Q + 2.0 * eps_beta, g_J)
+        _, J_B1g_m2 = self.p.exchange_channels(Q - 2.0 * eps_beta, g_J)
 
         dJ_7a_dQ = (J_B1g_m2[0] - 8.0 * J_B1g_m1[0] + 8.0 * J_B1g_p1[0] - J_B1g_p2[0]) / (12.0 * eps_beta)
         dJ_7b_dQ = (J_B1g_m2[1] - 8.0 * J_B1g_m1[1] + 8.0 * J_B1g_p1[1] - J_B1g_p2[1]) / (12.0 * eps_beta)
@@ -3169,147 +3289,231 @@ class RMFT_Solver:
         H_QQ_expect = np.sum(self.k_weights[:, None] * f_k * H_QQ_diag.real)
         return H_QQ_expect / 4.0  # 2 (sublattice) × 2 (particle-hole) Nambu doubling
 
-    def _rpa_closure(self, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, q: np.ndarray, Gamma_tau: float, V_JT_corr: float, E_k_cache: tuple, apply_diamagnetic_QQ: bool = False, dHdQ_precomputed: np.ndarray = None, mechanical: bool = True) -> dict:
-        """
-        Full Heisenberg RPA closure: nine spin×doublet channels plus the JT channel.
-
-        Raw 10×10 susceptibility in the basis [(τx,τy,τz)×(Γ6,Γ7a,Γ7b), Q]: τ_a=σ_a/2 are the channel-resolved Kramers-pseudospin operators
-        conjugate to the cluster-extracted c_ab tensor (the projected physical S_a may be rank-deficient and must not invert c_ab); the Q vertex is the tenth operator.
-        Then Moriya damping on the complete spin block, PSD projection of spin+JT, RPA with direction-resolved Jx/Jy NN couplings plus mean-tensor NNN/3NN shells, Stoner guard, and contraction to the physical Néel-axis spin.
-        """
+    def _rpa_closure(self, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, q: np.ndarray, Gamma_tau: float, V_JT_corr: float, E_k_cache: tuple, apply_diamagnetic_QQ: bool = False, dHdQ_precomputed: np.ndarray = None, diamagnetic_QQ_precomputed: float = None, mechanical: bool = True) -> dict:
         E_k_all, V_k_all = E_k_cache
-        _Delta_amp = float(np.sum(np.abs(Delta_vec)))
-        eta = max(_ETA_DELTA_FRAC * _Delta_amp, _ETA_GRID_FLOOR * self.p.t0)
+        eta = max(_ETA_DELTA_FRAC * float(np.sum(np.abs(Delta_vec))), _ETA_GRID_FLOOR * self.p.t0)
         dk = 2.0 * np.pi / _NK
-        nx = int(round(q[0] / dk)) % _NK
-        ny = int(round(q[1] / dk)) % _NK
+        nx, ny = (int(round(q[i] / dk)) % _NK for i in range(2))
         shift_idx = self.shift_table[nx, ny]
-        V_kQ = V_k_all[shift_idx]
-        E_kQ = E_k_all[shift_idx]
-        f_k = _fermi_function(E_k_all, self.kT)
-        f_kQ = _fermi_function(E_kQ, self.kT)
-        kernel = _lehmann_kernel(f_k, f_kQ, E_k_all, E_kQ, eta, self.kT)
-        kernel *= self.k_weights[:, None, None]
+        V_kQ, E_kQ = V_k_all[shift_idx], E_k_all[shift_idx]
+        f_k, f_kQ = _fermi_function(E_k_all, self.kT), _fermi_function(E_kQ, self.kT)
+        kernel = _lehmann_kernel(f_k, f_kQ, E_k_all, E_kQ, eta, self.kT) * self.k_weights[:, None, None]
 
         if mechanical:
             dHdQ = dHdQ_precomputed if dHdQ_precomputed is not None else self._calc_dHdQ(M, Q, Quad67, mu, g_t, g_J)
         else:
-            dH_Q_k = (self.g_JT_bare * self.B1g_24).astype(complex)
-            dHdQ = np.broadcast_to(dH_Q_k[None, :, :], (len(E_k_all), _N_BDG, _N_BDG))
-
+            dH_Q = (self.g_JT_bare * self.B1g_24).astype(complex)
+            dHdQ = np.broadcast_to(dH_Q[None], (len(E_k_all), _N_BDG, _N_BDG))
         if apply_diamagnetic_QQ and not mechanical:
             raise ValueError("The diamagnetic QQ term requires the full mechanical Q vertex.")
-
-        # Symmetric endpoint-average prescription for the finite-q Q vertex.
         dHdQ_q = 0.5 * (dHdQ + dHdQ[shift_idx])
 
         n_k = len(E_k_all)
-        # Accumulate the Gram matrix in k chunks to limit memory use.
         chunk_size = min(128, n_k)
-        _buf = self._chi_MA_buf
-        if _buf is None or _buf.shape != (_N_SPIN_CHANNELS + 1, chunk_size, _N_BDG, _N_BDG):
-            _buf = self._chi_MA_buf = np.empty((_N_SPIN_CHANNELS + 1, chunk_size, _N_BDG, _N_BDG), dtype=complex)
+        n_vertex = _N_RPA_SPIN_CHANNELS + 1
+        buf = self._chi_MA_buf
+        if buf is None or buf.shape != (n_vertex, chunk_size, _N_BDG, _N_BDG):
+            buf = self._chi_MA_buf = np.empty((n_vertex, chunk_size, _N_BDG, _N_BDG), dtype=complex)
+        G = np.zeros((n_vertex, n_vertex), dtype=complex)
+        spin_ops = [self.Tau_nambu_channels[ax][c] for ax in _SPIN_AXES for c in range(_N_PAIR_SECTORS)]
+        spin_ops.extend(self.S_inter_nambu[ax] for ax in _SPIN_AXES)
 
-        G = np.zeros((_N_SPIN_CHANNELS + 1, _N_SPIN_CHANNELS + 1), dtype=complex)
         for lo in range(0, n_k, chunk_size):
             hi = min(lo + chunk_size, n_k)
             sl = slice(lo, hi)
-            n_chunk = hi - lo
-            for ia, ax in enumerate(_SPIN_AXES):
-                for c in range(_N_PAIR_SECTORS):
-                    row = ia * _N_PAIR_SECTORS + c
-                    O = self.Tau_nambu_channels[ax][c]
-                    _buf[row, :n_chunk] = np.einsum('kan,ab,kbm->knm', V_k_all[sl].conj(), O, V_kQ[sl], optimize=True)
-            _buf[_N_SPIN_CHANNELS, :n_chunk] = np.einsum('kan,kab,kbm->knm', V_k_all[sl].conj(), dHdQ_q[sl], V_kQ[sl], optimize=True)
-            X = _buf[:, :n_chunk].reshape(_N_SPIN_CHANNELS + 1, -1)
+            nc = hi - lo
+            for row, O in enumerate(spin_ops):
+                buf[row, :nc] = np.einsum('kan,ab,kbm->knm', V_k_all[sl].conj(), O, V_kQ[sl], optimize=True)
+            buf[_N_RPA_SPIN_CHANNELS, :nc] = np.einsum('kan,kab,kbm->knm', V_k_all[sl].conj(), dHdQ_q[sl], V_kQ[sl], optimize=True)
+            X = buf[:, :nc].reshape(n_vertex, -1)
             G += ((X * kernel[sl].reshape(1, -1)) @ X.conj().T) / 4.0
 
         chi0 = 0.5 * (G.real + G.real.T)
-
         if apply_diamagnetic_QQ:
-            chi0[_N_SPIN_CHANNELS, _N_SPIN_CHANNELS] -= self._diamagnetic_QQ_term(M, Q, Quad67, mu, g_t, g_J, f_k, V_k_all)
+            dia_QQ = self._diamagnetic_QQ_term(M, Q, Quad67, mu, g_t, g_J, f_k, V_k_all) if diamagnetic_QQ_precomputed is None else float(diamagnetic_QQ_precomputed)
+            chi0[_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS] -= dia_QQ
 
-        # Normalize only the Q legs; the spin-spin block is already in its physical normalization.
-        chi0_spin_bare = chi0[:_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS].copy()
-        chi0[:_N_SPIN_CHANNELS, _N_SPIN_CHANNELS] /= self.g_JT_bare
-        chi0[_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] /= self.g_JT_bare
-        chi0[_N_SPIN_CHANNELS, _N_SPIN_CHANNELS] /= self.g_JT_bare**2
+        chi0_spin_bare = chi0[:_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS].copy()
+        chi0[:_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS] /= self.g_JT_bare
+        chi0[_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS] /= self.g_JT_bare
+        chi0[_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS] /= self.g_JT_bare**2
 
-        # Moriya damping acts on the complete spin block, not on only the Néel-axis slice.
-        w_s, U_s = np.linalg.eigh(chi0[:_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS])
-        w_d = w_s / np.maximum(1.0 + Gamma_tau * w_s, _MATH_EPS)
-        chi0[:_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] = (U_s * w_d) @ U_s.T
-        chi0 = 0.5 * (chi0 + chi0.T)
-
-        # PSD projection of the complete spin+JT susceptibility.
+        # Moriya damping is applied in the operator-orthonormalized basis and dresses the spin–Q cross response consistently.
+        chi0 = _moriya_damp_matrix(chi0, self.p.spin_exchange_gram, Gamma_tau, _N_RPA_SPIN_CHANNELS)
         ev, evc = np.linalg.eigh(chi0)
         if ev[0] < 0.0:
             chi0 = (evc * np.maximum(ev, 0.0)) @ evc.T
             chi0 = 0.5 * (chi0 + chi0.T)
 
-        # Direction-resolved Jx/Jy NN couplings without averaging; NNN/3NN shells use the x/y mean tensor via far = -4 (J2/J1) cos qx cos qy - 2 (J3/J1)(cos 2qx + cos 2qy). c_x=c_y recovers the cosine form, c_x-c_y gives the Q-odd B1g term.
-        Jx, Jy = self.p.exchange_tensors(Q, g_J)
+        Jx, Jy = self.p.exchange_tensors_rpa(Q, g_J)
         cqx, cqy = np.cos(q[:2])
         far = -4.0 * self.p.J2_over_J1 * cqx * cqy - 2.0 * self.p.J3_over_J1 * (np.cos(2.0*q[0]) + np.cos(2.0*q[1]))
-        Jq_c = -2.0 * (Jx * cqx + Jy * cqy) + 0.5 * far * (Jx + Jy)
-        idx = np.arange(_N_SPIN_CHANNELS).reshape(3, _N_PAIR_SECTORS).T
-        Jq = np.zeros((_N_SPIN_CHANNELS, _N_SPIN_CHANNELS), dtype=float)
-        Jq[idx[:, :, None], idx[:, None, :]] = Jq_c
-        J_q = 0.5 * (Jq + Jq.T)
+        J_q = -2.0 * (Jx * cqx + Jy * cqy) + 0.5 * far * (Jx + Jy)
+        J_q = 0.5 * (J_q + J_q.T)
 
-        # Stoner guard: with all nine pseudospin channels the undamped χ0 can push the AFM Stoner factor above 1; scaling by f makes the max real eigenvalue exactly _RPA_STONER_MAX, so reuse it for the returned stoner.
-        _st = float(np.max(np.linalg.eigvals(J_q @ chi0[:_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS]).real))
-        if _st > _RPA_STONER_MAX:
-            _f = _RPA_STONER_MAX / _st
-            chi0[:_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] *= _f
-            chi0[:_N_SPIN_CHANNELS, _N_SPIN_CHANNELS] *= _f
-            chi0[_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] *= _f
-            stoner = _RPA_STONER_MAX
-        else:
-            stoner = _st
+        U = np.zeros((_N_RPA_SPIN_CHANNELS + 1, _N_RPA_SPIN_CHANNELS + 1), dtype=float)
+        U[:_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS] = J_q
+        U[_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS] = float(V_JT_corr)
+        w_chi, v_chi = np.linalg.eigh(chi0)
+        sqrt_chi = (v_chi * np.sqrt(np.maximum(w_chi, 0.0))) @ v_chi.T
+        K = np.eye(n_vertex) - sqrt_chi @ U @ sqrt_chi
+        K = 0.5 * (K + K.T)
 
-        U = np.zeros((_N_SPIN_CHANNELS + 1, _N_SPIN_CHANNELS + 1), dtype=float)
-        U[:_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] = J_q
-        U[_N_SPIN_CHANNELS, _N_SPIN_CHANNELS] = float(V_JT_corr)
-        M4 = np.eye(_N_SPIN_CHANNELS + 1) - chi0 @ U
-        _st_full = float(np.max(np.linalg.eigvals(chi0 @ U).real))      # spin + JT block, after the guard: the JT coupling can still push the full factor above 1
-        det = float(np.linalg.det(M4))
-        det_floor = max(_MATH_EPS, 1e-4 * float(np.linalg.norm(M4)))
+        paulis = (_SIGMA_X, _SIGMA_Y, _SIGMA_Z)
+        S_coeff = np.zeros((3, _N_SPIN_CHANNELS), dtype=float)
+        for ia, ax in enumerate(_SPIN_AXES):
+            for c, cidx in enumerate(_CHANNEL_ORB_IDX):
+                block = self.p.S_ops[ax][np.ix_(cidx, cidx)]
+                for a, sigma in enumerate(paulis):
+                    S_coeff[ia, a * _N_PAIR_SECTORS + c] = float(np.real(np.trace(sigma @ block)))
+        C_spin = np.zeros((3, _N_RPA_SPIN_CHANNELS), dtype=float)
+        C_spin[:, :_N_SPIN_CHANNELS] = S_coeff
+        C_spin[:, _N_SPIN_CHANNELS:] = np.eye(3)
+        transverse_axes = [i for i, ax in enumerate(_SPIN_AXES) if ax != self.p.M_axis]
+        B_trans = C_spin[transverse_axes] @ sqrt_chi[:_N_RPA_SPIN_CHANNELS]
+        _, sing, vh = np.linalg.svd(B_trans, full_matrices=True)
+        rank = int(np.sum(sing > max(float(sing[0]) if sing.size else 0.0, _MATH_EPS) * 1e-10))
+        T, L = vh[:rank], vh[rank:]
+        K_trans = T @ K @ T.T
+        if L.size:
+            K_trans -= T @ K @ L.T @ np.linalg.pinv(L @ K @ L.T, rcond=1e-10) @ L @ K @ T.T
+        transverse_mass = float(np.min(np.linalg.eigvalsh(0.5 * (K_trans + K_trans.T))))
+
+        chi_spin = chi0[:_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS]
+        M_rpa = np.eye(n_vertex) - chi0 @ U
+        stoner = max(float(np.max(np.linalg.eigvals(J_q @ chi_spin).real)),
+                     float(np.max(np.linalg.eigvals(chi0 @ U).real)))
+        det = float(np.linalg.det(M_rpa))
+        det_floor = max(_MATH_EPS, 1e-4 * float(np.linalg.norm(M_rpa)))
         det_safe = (math.copysign(det_floor, det) if det != 0.0 else det_floor) if abs(det) < det_floor else det
+        unstable = not np.isfinite(stoner) or stoner >= _RPA_STONER_LIMIT
+        if unstable:
+            nan3 = np.full((3, 3), np.nan, dtype=float)
+            return {
+                'chi_SS': float('nan'), 'chi_SQ': float('nan'), 'chi_QQ': float('nan'),
+                'chi_SS_tensor': nan3, 'chi_pm': complex(np.nan, np.nan),
+                'det': det_safe, 'stoner': float(stoner), 'transverse_mass': transverse_mass,
+                'chi0_spin_bare': chi0_spin_bare, 'J_q': J_q,
+                'valid': False, 'unstable': True,
+                'near_qcp': bool(stoner >= _RPA_STONER_WARN),
+            }
 
-        # Contract the full pseudospin susceptibility back to the physical selected Néel-axis spin used by M. For each doublet, S_axis = Σ_a Tr[σ_a S_axis] τ_a because τ_a=σ_a/2.
-        S_axis_coeff = np.zeros(_N_SPIN_CHANNELS, dtype=float)
-        _paulis = (_SIGMA_X, _SIGMA_Y, _SIGMA_Z)
-        for c, cidx in enumerate(_CHANNEL_ORB_IDX):
-            S_block = self.S_axis_op[np.ix_(cidx, cidx)]
-            for a, sigma in enumerate(_paulis):
-                S_axis_coeff[a * _N_PAIR_SECTORS + c] = float(np.real(np.trace(sigma @ S_block)))
-        chi_spin = chi0[:_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS]
-        chi_SQ_vector = chi0[:_N_SPIN_CHANNELS, _N_SPIN_CHANNELS].copy()
-        chi_SS_axis = float(S_axis_coeff @ chi_spin @ S_axis_coeff)
-        chi_SQ_axis = float(S_axis_coeff @ chi_SQ_vector)
-        chi_SS_trace = float(np.trace(chi_spin))
+        chi_rpa = np.linalg.solve(M_rpa, chi0)
+        chi_rpa = 0.5 * (chi_rpa + chi_rpa.T)
+        chi_spin = chi_rpa[:_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS]
+        chi_SQ = chi_rpa[:_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS]
+        chi_SS_tensor = C_spin @ chi_spin @ C_spin.T
+        chi_SS_tensor = 0.5 * (chi_SS_tensor + chi_SS_tensor.T)
+        axis_idx = _SPIN_AXES.index(self.p.M_axis)
+        chi_SS_axis = float(chi_SS_tensor[axis_idx, axis_idx])
+        chi_SQ_axis = float(C_spin[axis_idx] @ chi_SQ)
+        chi_pm = complex(np.array([1.0, 1j, 0.0]) @ chi_SS_tensor @ np.array([1.0, -1j, 0.0]))
 
         return {
             'chi_SS': chi_SS_axis,
-            'chi_SS_axis': chi_SS_axis,
-            'chi_SS_trace': chi_SS_trace,
             'chi_SQ': chi_SQ_axis,
-            'chi_SQ_vector': chi_SQ_vector,
-            'chi_QS': chi_SQ_axis,
-            'chi_QQ': float(chi0[_N_SPIN_CHANNELS, _N_SPIN_CHANNELS]),
+            'chi_QQ': float(chi_rpa[_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS]),
+            'chi_SS_tensor': chi_SS_tensor,
+            'chi_pm': chi_pm,
             'det': det_safe,
-            'M4': M4,
-            'stoner': stoner,
-            'stoner_raw': _st,
-            'stoner_full': _st_full,
-            'chi0': chi0,
+            'stoner': float(stoner),
+            'transverse_mass': transverse_mass,
             'chi0_spin_bare': chi0_spin_bare,
             'J_q': J_q,
+            'valid': True, 'unstable': False,
+            'near_qcp': bool(stoner >= _RPA_STONER_WARN),
         }
 
+    def _transverse_stability_grid(self, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, Gamma_tau: float, V_JT_corr: float, E_k_cache: tuple, dHdQ: np.ndarray, n_q: int = _TRANSVERSE_Q_N) -> dict:
+        q_idx = np.unique(np.rint(np.arange(n_q) * _NK / n_q).astype(int)) % _NK
+        dk = 2.0 * np.pi / _NK
+        axes = [i for i, ax in enumerate(_SPIN_AXES) if ax != self.p.M_axis]
+        mass_min, mass_q, chi_max, chi_q = float('inf'), np.zeros(2), 0.0, np.zeros(2)
+        mass_grid = np.empty((len(q_idx), len(q_idx)), dtype=float)
+        chi_valid = False
+        f_k = _fermi_function(E_k_cache[0], self.kT)
+        dia_QQ = self._diamagnetic_QQ_term(M, Q, Quad67, mu, g_t, g_J, f_k, E_k_cache[1])
+        for i, ix in enumerate(q_idx):
+            for j, iy in enumerate(q_idx):
+                q = np.array([ix * dk, iy * dk])
+                rp = self._rpa_closure(M, Q, Delta_vec, Quad67, mu, g_t, g_J, q, Gamma_tau, V_JT_corr, E_k_cache, apply_diamagnetic_QQ=True, dHdQ_precomputed=dHdQ, diamagnetic_QQ_precomputed=dia_QQ)
+                mass = float(rp.get('transverse_mass', float('nan')))
+                mass_grid[i, j] = mass
+                if np.isfinite(mass) and mass < mass_min:
+                    mass_min, mass_q = mass, q.copy()
+                if rp.get('valid', True) and np.all(np.isfinite(rp['chi_SS_tensor'])):
+                    chi_t = rp['chi_SS_tensor'][np.ix_(axes, axes)]
+                    chi_t_max = float(np.max(np.linalg.eigvalsh(0.5 * (chi_t + chi_t.T))))
+                    chi_valid = True
+                    if chi_t_max > chi_max:
+                        chi_max, chi_q = chi_t_max, q.copy()
+        finite_mass = bool(np.all(np.isfinite(mass_grid)))
+        return {'stable': bool(finite_mass and mass_min >= _HESS_NEG_TOL), 'valid': chi_valid, 'mass_grid': mass_grid, 'q_grid': q_idx * dk, 'mass_min': float(mass_min), 'q_min': mass_q, 'chi_perp_max': float(chi_max), 'q_chi_max': chi_q, 'n_q': int(len(q_idx) ** 2)}
+
+    def _cluster_M_hessian_at_zero(self, mu: float, g_t: float, g_J: float) -> np.ndarray:
+        M0 = np.zeros(_N_MOM, dtype=float)
+        X0 = np.zeros(_N_QUAD67, dtype=complex)
+        J = self.p.exchange_weiss_tensor(0.0, g_J, self.p.M_axis)
+        nodes, _, trw = self._cluster_fs_quadrature(M0, 0.0, X0, mu, g_t, g_J, n_beta=1)
+        H = self._build_H_cluster(M0, 0.0, _Z_EFF, X0, mu, g_t, g_J, float(nodes[0]), trw, True)
+        evals, evecs = _eigh_blocks(H)
+        E = np.asarray(evals, dtype=float) - float(evals[0])
+        beta = 1.0 / self.kT
+        p = np.exp(np.clip(-beta * E, -700.0, 0.0))
+        p /= max(float(p.sum()), _MATH_EPS)
+        ids = np.flatnonzero(p > 1e-14)
+        Vlo = evecs[:, ids]
+        eta = max(_ETA_T_FRAC * self.kT, _ETA_GRID_FLOOR * self.p.t0)
+        dE = E[None, :] - E[ids, None]
+        dp = p[ids, None] - p[None, :]
+        kernel = np.empty_like(dE)
+        mask = np.abs(dE) > eta
+        kernel[mask] = dp[mask] / dE[mask]
+        kernel[~mask] = beta * 0.5 * (p[ids, None] + p[None, :])[~mask]
+        factor = np.where(p > 1e-14, 1.0, 2.0)[None, :]
+        eye = csr_matrix(np.eye(_N_ORB, dtype=complex))
+        ops_eig = []
+        for op in self.p.M_ops:
+            O = csr_matrix((_N_ORB**_CLUSTER_SIZE, _N_ORB**_CLUSTER_SIZE), dtype=complex)
+            for site, sign in enumerate(_SIGN_M):
+                factors = [eye] * _CLUSTER_SIZE
+                factors[site] = csr_matrix(op)
+                term = _sparse_kron(_sparse_kron(_sparse_kron(factors[0], factors[1], format='csr'), factors[2], format='csr'), factors[3], format='csr')
+                O += 0.5 * sign * term
+            Oe = Vlo.conj().T @ (O @ evecs)
+            avg = float(np.sum(p[ids] * Oe[np.arange(ids.size), ids].real))
+            Oe[:, ids] -= avg * np.eye(ids.size)
+            ops_eig.append(Oe)
+        chi_exact = np.empty((_N_MOM, _N_MOM), dtype=float)
+        for a in range(_N_MOM):
+            for b in range(a, _N_MOM):
+                value = float(np.sum(kernel * factor * ops_eig[a] * ops_eig[b].conj()).real)
+                chi_exact[a, b] = chi_exact[b, a] = value
+
+        h0 = self.build_local_hamiltonian_for_bdg(+1.0, M0, J, mu, _Z)
+        e0, u0 = np.linalg.eigh(h0)
+        ep = e0 - float(e0[0])
+        pp = np.exp(np.clip(-beta * ep, -700.0, 0.0))
+        pp /= max(float(pp.sum()), _MATH_EPS)
+        de = ep[None, :] - ep[:, None]
+        dp0 = pp[:, None] - pp[None, :]
+        k0 = np.empty_like(de)
+        m0 = np.abs(de) > eta
+        k0[m0] = dp0[m0] / de[m0]
+        k0[~m0] = beta * 0.5 * (pp[:, None] + pp[None, :])[~m0]
+        Oloc = [u0.conj().T @ op @ u0 for op in self.p.M_ops]
+        chi_mf = np.empty((_N_MOM, _N_MOM), dtype=float)
+        for a in range(_N_MOM):
+            for b in range(a, _N_MOM):
+                value = float(np.sum(k0 * Oloc[a] * Oloc[b].conj()).real)
+                chi_mf[a, b] = chi_mf[b, a] = value
+
+        H_exact = _Z_EFF * J - _Z_EFF**2 * (J.T @ chi_exact @ J)
+        H_mf = _Z * J - _Z**2 * (J.T @ chi_mf @ J)
+        return 0.5 * ((H_exact - H_mf) + (H_exact - H_mf).T)
+
     def _moriya_gamma_tau_from_landau(self, target_doping: float, mu: float, g_t: float, g_J: float) -> float:
-        """One-component classical SCR closure using the M=0 Landau quartic and the full 9×9 RPA spin susceptibility."""
+        """Classical SCR closure only when the M=0 state has a resolved positive quadratic and quartic stiffness."""
         cache = self.__dict__.setdefault('_moriya_scr_cache', {})
         key = (round(float(target_doping), 8), round(float(g_t), 9), round(float(g_J), 9), round(float(self.kT), 10))
         if key in cache:
@@ -3317,23 +3521,95 @@ class RMFT_Solver:
             return float(cache[key]['Gamma_tau'])
 
         Q0 = 0.0
-        M0 = np.zeros(_N_PAIR_SECTORS, dtype=float)
+        M0 = np.zeros(_N_MOM, dtype=float)
         D0 = np.zeros(_N_DELTA, dtype=complex)
         X0 = np.zeros(_N_QUAD67, dtype=complex)
         mu0, _ = self._find_mu_for_density(target_doping, M0, Q0, D0, X0, mu, g_t, g_J)
         dFc_ref = self._dFc_reference(target_doping, mu0, g_t, g_J)
+        eps_M = np.full(_N_MOM, 3e-3, dtype=float)      # F_bulk noise ~1e-9 eV (μ re-fit): a 1e-4 step puts ~0.07 eV² of noise on the off-diagonal Hessian; 3e-3 is still ≪ kT/(Weiss splitting per unit M)
+        def F_bulk(Mc: np.ndarray) -> float:
+            mu_m, n_m = self._find_mu_for_density(target_doping, Mc, Q0, D0, X0, mu0, g_t, g_J)
+            return self._canonical_free_energy(target_doping, Mc, Q0, D0, X0, mu_m, g_t, g_J, 0.0, 0.0, mu_n=(mu_m, n_m))
+        _, _, H_bulk = _fd_grad_hessian(F_bulk, M0, eps_M, need_grad=True)
+        H_cluster = self._cluster_M_hessian_at_zero(mu0, g_t, g_J)
+        _P_g = _moment_gauge_projector(self.p._exchange_J_q(Q0, g_J, np.pi, np.pi))
+        H_bulk, H_cluster = _stiffen_gauge(H_bulk, _P_g), _stiffen_gauge(H_cluster, _P_g)
+        H0 = H_bulk + H_cluster
+        H0 = 0.5 * (H0 + H0.T)
+        _w, _V = np.linalg.eigh(H0)
+        soft_eig = float(_w[0])
+        ray_has_g6 = bool(abs(_V[0, 0]) >= _MORIYA_SOFT_MIN_G6)
+        n_ray = (_V[:, 0] / _V[0, 0]) if ray_has_g6 else _V[:, 0] / np.linalg.norm(_V[:, 0])
+        ray_kind = 'Γ6-normalized soft Hessian mode' if ray_has_g6 else 'soft mode with weak Γ6 component'
+        a_hessian = float(n_ray @ H0 @ n_ray)
+        a_bulk_hessian = float(n_ray @ H_bulk @ n_ray)
+        a_cluster_hessian = float(n_ray @ H_cluster @ n_ray)
+        if not ray_has_g6 or a_hessian <= 0.0:
+            status = 'disabled_soft_mode_not_G6' if not ray_has_g6 else 'disabled_negative_quadratic'
+            info = {'a_landau': a_hessian, 'a_bulk': a_bulk_hessian, 'a_cluster': a_cluster_hessian,
+                    'a_hessian': a_hessian, 'a_rel_change': float('nan'),
+                    'b_landau': float('nan'), 'b_bulk': float('nan'), 'b_cluster': float('nan'),
+                    'b_coarse': float('nan'), 'b_noise': float('nan'), 'b_rel_change': float('nan'), 'b_reliable': False, 'c2': float('nan'),
+                    'landau_step': float('nan'), 'landau_step_coarse': float('nan'), 'landau_ray': n_ray.copy(),
+                    'landau_ray_kind': ray_kind, 'soft_hessian_eig': soft_eig, 'chi_bz': float('nan'),
+                    'chi_afm': float('nan'), 'chi_ratio': float('nan'), 'Gamma_tau': 0.0, 'n_q': 0, 'scr_status': status}
+            _scf_log('MORIYA-WARN', f"M=0 is not a suitable Γ6 paramagnetic SCR reference (soft Hessian eig={soft_eig:+.3e}, a_M={a_hessian:+.4e}, ray={ray_kind}); Γτ=0")
+            cache[key] = info
+            self._moriya_scr_info = info
+            return 0.0
 
-        def F_of_M(Mval: float) -> float:
-            Mc = M0.copy(); Mc[0] = Mval
+        _parts_cache = {}
+        def F_parts(Mval: float) -> Tuple[float, float]:
+            key_m = round(float(Mval), 14)
+            if key_m in _parts_cache:
+                return _parts_cache[key_m]
+            Mc = M0 + Mval * n_ray
             mu_m, n_m = self._find_mu_for_density(target_doping, Mc, Q0, D0, X0, mu0, g_t, g_J)
             F_bulk = self._canonical_free_energy(target_doping, Mc, Q0, D0, X0, mu_m, g_t, g_J, 0.0, 0.0, mu_n=(mu_m, n_m))
             F_cluster = self._dF_cluster(Mc, Q0, D0, X0, mu_m, g_t, g_J)[0] - dFc_ref
-            return F_bulk + F_cluster
+            _parts_cache[key_m] = (float(F_bulk), float(F_cluster))
+            return _parts_cache[key_m]
 
-        h = _MORIYA_LANDAU_M_STEP
-        Fm2, Fm1, F0, Fp1, Fp2 = (F_of_M(x * h) for x in (-2.0, -1.0, 0.0, 1.0, 2.0))
-        a_landau = (-Fm2 + 16.0 * Fm1 - 30.0 * F0 + 16.0 * Fp1 - Fp2) / (12.0 * h**2)
-        b_landau = (Fm2 - 4.0 * Fm1 + 6.0 * F0 - 4.0 * Fp1 + Fp2) / (6.0 * h**4)
+        Jpp = self.p._exchange_J_q(Q0, g_J, np.pi, np.pi)
+        _s_amp = np.array([np.max(np.abs(np.linalg.eigvalsh(O))) for O in self.p.M_ops])
+        h_per_M = float(np.max(np.abs(Jpp @ n_ray) * _s_amp))
+        h_coarse = float(np.clip(_MORIYA_LW_KT_FRAC * self.kT / (2.0 * max(h_per_M, _MATH_EPS)),
+                                 2.0 * _MORIYA_LANDAU_M_STEP_MIN, _MORIYA_LANDAU_M_STEP))
+        h_fine = 0.5 * h_coarse
+
+        def landau_at_step(h: float, part: int) -> Tuple[float, float]:
+            vals = [F_parts(x * h)[part] for x in (-2.0, -1.0, 0.0, 1.0, 2.0)]
+            Fm2, Fm1, F0, Fp1, Fp2 = vals
+            a = (-Fm2 + 16.0 * Fm1 - 30.0 * F0 + 16.0 * Fp1 - Fp2) / (12.0 * h**2)
+            b = (Fm2 - 4.0 * Fm1 + 6.0 * F0 - 4.0 * Fp1 + Fp2) / (6.0 * h**4)
+            return float(a), float(b)
+
+        (a_bulk, b_bulk), (a_cluster, b_cluster) = (landau_at_step(h_fine, part) for part in (0, 1))
+        (_, b_bulk_coarse), (_, b_cluster_coarse) = (landau_at_step(h_coarse, part) for part in (0, 1))
+        a_landau, b_landau = a_bulk + a_cluster, b_bulk + b_cluster
+        a_rel_change = abs(a_landau - a_hessian) / max(abs(a_landau), abs(a_hessian), _MATH_EPS)
+        b_coarse = b_bulk_coarse + b_cluster_coarse
+        b_noise = math.sqrt(140.0) * _FULL_RELAX_F_NOISE / (6.0 * h_fine**4)
+        b_rel_change = abs(b_landau - b_coarse) / max(abs(b_landau), b_noise, _MATH_EPS)
+        b_reliable = bool(np.isfinite(b_landau) and b_landau > _MORIYA_B_NOISE_SIGMA * b_noise
+                          and b_coarse > 0.0 and b_rel_change <= _MORIYA_B_REL_TOL)
+        a_reliable = bool(a_landau > 0.0 and a_rel_change <= _MORIYA_B_REL_TOL)
+        M_ray_op = np.einsum('d,dij->ij', n_ray, self.p.M_ops, optimize=True)
+        c2 = (2.0 * np.max(np.abs(np.linalg.eigvalsh(M_ray_op))))**2
+        coeff = c2**2 * b_landau * self.kT
+        if not a_reliable or not b_reliable or coeff <= 0.0:
+            status = 'disabled_negative_quadratic' if not a_reliable else 'disabled_unreliable_quartic'
+            info = {'a_landau': float(a_landau), 'a_bulk': float(a_bulk), 'a_cluster': float(a_cluster),
+                    'a_hessian': float(a_hessian), 'a_rel_change': float(a_rel_change),
+                    'b_landau': float(b_landau), 'b_bulk': float(b_bulk), 'b_cluster': float(b_cluster),
+                    'b_coarse': float(b_coarse), 'b_noise': float(b_noise), 'b_rel_change': float(b_rel_change), 'b_reliable': bool(b_reliable), 'c2': float(c2),
+                    'landau_step': h_fine, 'landau_step_coarse': h_coarse, 'landau_ray': n_ray.copy(),
+                    'landau_ray_kind': ray_kind, 'soft_hessian_eig': soft_eig, 'chi_bz': float('nan'),
+                    'chi_afm': float('nan'), 'chi_ratio': float('nan'), 'Gamma_tau': 0.0, 'n_q': 0, 'scr_status': status}
+            _scf_log('MORIYA-WARN', f"SCR disabled: a_M={a_landau:+.4e} (Hessian={a_hessian:+.4e}, Δa/a={a_rel_change:.2f}), b_M={b_landau:+.4e} (coarse={b_coarse:+.4e}, σ_b≈{b_noise:.2e}, Δb/b={b_rel_change:.2f})")
+            cache[key] = info
+            self._moriya_scr_info = info
+            return 0.0
 
         vbdg = self._get_vbdg()
         E_k_cache = self._get_chi0_norm_cache(M0, Q0, X0, mu0, g_t, g_J, vbdg)
@@ -3348,35 +3624,73 @@ class RMFT_Solver:
                 w, U = np.linalg.eigh(rp['chi0_spin_bare'])
                 q_data.append((int(ix), int(iy), np.maximum(w, 0.0), U, rp['J_q']))
 
-        tau_idx = _SPIN_AXES.index(self.p.M_axis) * _N_PAIR_SECTORS
-        eye = np.eye(_N_SPIN_CHANNELS)
+        axis_idx = _SPIN_AXES.index(self.p.M_axis)
+        B_mom = np.zeros((_N_RPA_SPIN_CHANNELS, _N_MOM), dtype=float)
+        for c, cidx in enumerate(_CHANNEL_ORB_IDX):
+            block = self.p.M_ops[c][np.ix_(cidx, cidx)]
+            for a, sigma in enumerate((_SIGMA_X, _SIGMA_Y, _SIGMA_Z)):
+                B_mom[3 * a + c, c] = float(np.real(np.trace(sigma @ block)))
+        B_mom[_N_SPIN_CHANNELS + axis_idx, _I_M_INT] = 1.0
+        ray_vertex = B_mom @ n_ray
+        eye = np.eye(_N_RPA_SPIN_CHANNELS)
 
         def chi_bz(Gamma: float) -> Tuple[float, float]:
             values, chi_afm = [], 0.0
             for ix, iy, w, U, Jq in q_data:
-                chi0 = (U * (w / (1.0 + Gamma * w))) @ U.T
+                chi0_bare = (U * w) @ U.T
+                chi0 = _moriya_damp_matrix(chi0_bare, self.p.spin_exchange_gram, Gamma, _N_RPA_SPIN_CHANNELS)
                 stoner = float(np.max(np.linalg.eigvals(Jq @ chi0).real))
-                if stoner > _RPA_STONER_MAX:
-                    chi0 *= _RPA_STONER_MAX / stoner
+                if (not np.isfinite(stoner)) or stoner >= _RPA_STONER_LIMIT:
+                    return float('inf'), float('inf')
                 chi_rpa = np.linalg.solve(eye - chi0 @ Jq, chi0)
                 chi_rpa = 0.5 * (chi_rpa + chi_rpa.T)
-                value = float(chi_rpa[tau_idx, tau_idx])
+                value = float(ray_vertex @ chi_rpa @ ray_vertex)
                 values.append(value)
                 if ix == _NK // 2 and iy == _NK // 2:
                     chi_afm = value
             return float(np.mean(values)), float(chi_afm)
 
-        chi0_bz, _ = chi_bz(0.0)
-        c2 = (2.0 * np.max(np.abs(np.linalg.eigvalsh(self.S_axis_op[0:2, 0:2]))))**2
+        M_ray_op = np.einsum('d,dij->ij', n_ray, self.p.M_ops, optimize=True)
+        c2 = (2.0 * np.max(np.abs(np.linalg.eigvalsh(M_ray_op))))**2
         coeff = c2**2 * b_landau * self.kT
-        if b_landau <= 0.0:
-            _scf_log('MORIYA-WARN', f"Landau quartic b_M={b_landau:+.4e} <= 0 (a_M={a_landau:+.4e}): the classical SCR closure is undefined here (saturating cluster term / first-order-like); "
-                                    "Gamma_tau is set to 0, i.e. NO Moriya damping is applied at this state")
-        upper = max(0.0, coeff * chi0_bz)
-        Gamma_tau = brentq(lambda gamma: gamma - coeff * chi_bz(gamma)[0], 0.0, upper) if upper > 0.0 else 0.0
+        chi0_bz, _ = chi_bz(0.0)
+
+        def _scr_residual(gamma: float) -> float:
+            chi_mean, _ = chi_bz(float(gamma))
+            if not np.isfinite(chi_mean):
+                return -1e300
+            return float(gamma - coeff * chi_mean)
+
+        g_hi = max(1e-10, coeff * (chi0_bz if np.isfinite(chi0_bz) else 1.0), 1e-8)
+        for _ in range(80):
+            f_hi = _scr_residual(g_hi)
+            if np.isfinite(f_hi) and f_hi > 0.0:
+                break
+            g_hi *= 2.0
+        else:
+            f_hi = -1e300
+        Gamma_tau, scr_status = 0.0, 'no_finite_stable_branch'
+        if np.isfinite(f_hi) and f_hi > 0.0:
+            grid = np.geomspace(max(g_hi * 1e-12, 1e-12), g_hi, 240)
+            f_grid = np.asarray([_scr_residual(float(g)) for g in grid])
+            brackets = [(float(grid[i]), float(grid[i + 1])) for i in range(len(grid) - 1)
+                        if np.isfinite(f_grid[i]) and np.isfinite(f_grid[i + 1]) and f_grid[i] <= 0.0 <= f_grid[i + 1]]
+            roots = [float(brentq(_scr_residual, lo, hi, xtol=1e-12, rtol=1e-9)) for lo, hi in brackets]
+            roots = [g for g in roots if abs(_scr_residual(g)) <= 1e-6 * max(g, 1e-9)]
+            if roots:
+                Gamma_tau, scr_status = roots[0], 'self_consistent_stable_root'
+            else:
+                scr_status = 'no_stable_bracket'
+
         chi_bz_final, chi_afm = chi_bz(Gamma_tau)
-        info = {'a_landau': float(a_landau), 'b_landau': float(b_landau), 'chi_bz': chi_bz_final, 'chi_afm': chi_afm,
-                'chi_ratio': chi_bz_final / max(chi_afm, _MATH_EPS), 'Gamma_tau': float(Gamma_tau), 'n_q': len(q_data)}
+        info = {'a_landau': float(a_landau), 'a_bulk': float(a_bulk), 'a_cluster': float(a_cluster),
+                'b_landau': float(b_landau), 'b_bulk': float(b_bulk), 'b_cluster': float(b_cluster),
+                'a_hessian': float(a_hessian), 'a_rel_change': float(a_rel_change),
+                'b_coarse': float(b_coarse), 'b_noise': float(b_noise), 'b_rel_change': float(b_rel_change), 'b_reliable': b_reliable, 'c2': float(c2),
+                'landau_step': h_fine, 'landau_step_coarse': h_coarse, 'landau_ray': n_ray.copy(), 'landau_ray_kind': ray_kind,
+                'soft_hessian_eig': soft_eig, 'chi_bz': chi_bz_final, 'chi_afm': chi_afm,
+                'chi_ratio': chi_bz_final / max(chi_afm, _MATH_EPS) if np.isfinite(chi_bz_final) and np.isfinite(chi_afm) else float('nan'),
+                'Gamma_tau': float(Gamma_tau), 'n_q': len(q_data), 'scr_status': scr_status}
         cache[key] = info
         self._moriya_scr_info = info
         return float(Gamma_tau)
@@ -3437,9 +3751,8 @@ class RMFT_Solver:
             f"kTc/t_eff={kTc_over_teff:.2f} < 0.5 — Tc below coherence scale",
             f"kTc/t_eff={kTc_over_teff:.2f} ≥ 0.5 — target Tc above mean-field BdG scale: MF Tc is a lower bound, λ_lin_max is the real indicator"))
         
-        c2 = (2.0 * np.max(np.abs(np.linalg.eigvalsh(self.S_axis_op[0:2, 0:2]))))**2
         scr = self._moriya_scr_info
-        _scf_log("MORIYA", f"  c²={c2:.5f}; a_M={scr['a_landau']:+.4e}; b_M={scr['b_landau']:+.4e}; <χττ>_BZ={scr['chi_bz']:.4f}/eV; χττ(Q)={scr['chi_afm']:.4f}/eV; ratio={scr['chi_ratio']:.3f}; Γ_τ={Gamma_tau*1e3:.2f} meV")
+        _scf_log("MORIYA", f"  c²={scr.get('c2', float('nan')):.5f}; a_M={scr['a_landau']:+.4e}; b_M={scr['b_landau']:+.4e} (h={scr.get('landau_step', float('nan')):.4f}, Δb/b={scr.get('b_rel_change', float('nan')):.2f}, σ_b={scr.get('b_noise', float('nan')):.2e}); ray={scr.get('landau_ray_kind', '?')}; SCR={scr.get('scr_status', '?')}; Γ_τ={Gamma_tau*1e3:.2f} meV")
 
         total_n   = np.sum(self._compute_orbital_densities(*E_k_cache))
         beta_all  = self.p.wave_function_weight(tx_bare, ty_bare, self.k_points[:, 0], self.k_points[:, 1])
@@ -3475,19 +3788,22 @@ class RMFT_Solver:
 
         # ── 5. h_afm chain + κ_B1g perturbativity ─────────────────────────
         _s_ax_amp = np.array([np.max(np.abs(np.linalg.eigvalsh(self.S_axis_op[2*_c:2*_c+2, 2*_c:2*_c+2]))) for _c in range(_N_PAIR_SECTORS)])
-        h_afm_M0  = (self.p._exchange_J_q(Q, g_J, np.pi, np.pi) * M * _s_ax_amp)[0]
+        h_afm_M0  = float((self.p._exchange_J_q(Q, g_J, np.pi, np.pi) @ np.asarray(M, dtype=float))[0] * _s_ax_amp[0])
+        h_Sint_M0 = float((self.p._exchange_J_q(Q, g_J, np.pi, np.pi) @ np.asarray(M, dtype=float))[_I_M_INT] * np.max(np.abs(np.linalg.eigvalsh(self.p.M_ops[_I_M_INT]))))      # Weiss field on the interdoublet S^{M_axis}
         _h_over_halfBW = h_afm_M0 / (_Z * t_eff)
         _h_over_dCF    = h_afm_M0 / abs(self.p.Delta_CF)
         _kappa_over_dCF = max(abs(self.p.kappa_cross[0]), abs(self.p.kappa_cross[1])) / abs(self.p.Delta_CF)
         _scf_log("PREFLIGHT",
-            f"h_afm={h_afm_M0*1e3:.1f} meV  h_afm/(Z·t_eff)={_h_over_halfBW:.2f} [{'metallic AFM' if _h_over_halfBW < 1.0 else 'marginal/insulating'}]  "
+            f"h_afm={h_afm_M0*1e3:.1f} meV  h_Sint={h_Sint_M0*1e3:.1f} meV  h_afm/(Z·t_eff)={_h_over_halfBW:.2f} [{'metallic AFM' if _h_over_halfBW < 1.0 else 'marginal/insulating'}]  "
             f"h_afm/Δ_CF={_h_over_dCF:.2f} [{'not marginal' if _h_over_dCF < 0.6 else 'level-crossing proximity'}]  "
             f"κ_B1g/Δ_CF={_kappa_over_dCF:.3f} [{'perturbative' if _kappa_over_dCF < 0.4 else 'Löwdin estimate biased'}]")
         
         _regime = 'subcritical' if vertex_cache['lambda_lin_max'] < 0.7 else ('critical' if vertex_cache['lambda_lin_max'] <= 1.4 else 'supercritical')
         K_full = self.compute_full_relaxed_stiffness(target_doping, M, Q, Delta_vec, Quad67, mu, g_t, g_J, F_cluster['V_JT_corr'], 0.0, vertex_cache=vertex_cache)
         _scf_log("PREFLIGHT",
-            f"state: M₀={np.array2string(M, precision=4)}  |Δ|₂={float(np.linalg.norm(np.abs(Delta_vec))):.4e}  λ_lin_max={vertex_cache['lambda_lin_max']:.3f} [{_regime}]")
+            f"state: M₀={np.array2string(M, precision=4)}  |Δ|₂={float(np.linalg.norm(np.abs(Delta_vec))):.4e}  "
+            f"λ_pair(gΔ)={vertex_cache['lambda_lin_max']:.3f}  λ_pair(uniform g)={vertex_cache['lambda_lin_max_uniform_g']:.3f}  λ_FS(unweighted)={vertex_cache['lambda_lin_max_FS']:.3f} [{_regime}]"
+            + ("  ⚠ λ_pair is >3× its uniform-g value: the supercriticality comes from the class-dependent Cooper-leg g (onsite/NNN vs NN) acting on FS-degenerate harmonics" if vertex_cache['lambda_lin_max'] > 3.0 * max(vertex_cache['lambda_lin_max_uniform_g'], 1e-12) else ""))
         _scf_log("PREFLIGHT",
             f"K_frozen_full {K_full['K_frozen_full']:+.4f}  K_full_relaxed={K_full['K_full_relaxed']:+.4f}  K_schur_Delta={K_full['K_schur_Delta']:+.4f}  K_schur_Xi={K_full['K_schur_Xi']:+.4f}  "
             f"[{'well-defined' if K_full['well_defined'] else 'ALGEBRAIC (preflight state need not be converged): ' + K_full['reason']}]")
@@ -3571,39 +3887,6 @@ class RMFT_Solver:
         }
         return self._pair_sym
 
-    @staticmethod
-    def _normal_kramers_basis_signed(h_x: np.ndarray, bands_x: np.ndarray) -> Tuple[np.ndarray, int]:
-        """Two-column Kramers frames from signed-energy-ordered 12x12 particle Hamiltonians.
-
-        Unlike the older Claude reference, v6 labels bands by signed energy,
-        not by |xi|.  This routine preserves that label.  The second vector is
-        the AFM time-reversal partner Theta' u*, orthogonalized in the same
-        two-dimensional eigenspace.
-        """
-        E, V = np.linalg.eigh(h_x)
-        row = np.arange(len(h_x))
-
-        u = V[row, :, 2 * bands_x].copy()
-        v = np.einsum('ab,nb->na', _THETA_AF, u.conj(), optimize=True)
-        v -= u * np.einsum('na,na->n', u.conj(), v)[:, None]
-        vn = np.linalg.norm(v, axis=1)
-        bad = vn < 1e-10
-        if np.any(bad):
-            vf = V[row[bad], :, 2 * bands_x[bad] + 1].copy()
-            vf -= u[bad] * np.einsum('na,na->n', u[bad].conj(), vf)[:, None]
-            v[bad] = vf
-            vn[bad] = np.linalg.norm(vf, axis=1)
-        v /= np.maximum(vn[:, None], 1e-300)
-        target = E[row, 2 * bands_x]
-        residual = np.linalg.norm(np.einsum('nij,nj->ni', h_x, v) - target[:, None] * v, axis=1)
-        if float(np.max(residual, initial=0.0)) > 2e-6:
-            raise RuntimeError('AFM-time-reversal partner leaves the selected signed Kramers doublet 'f'(max residual={float(np.max(residual)):.3e} eV)')
-        degenerate = 0
-        for i in range(_N_BAND_GAP - 1):
-            close = np.abs(E[:, 2 * (i + 1)] - E[:, 2 * i]) < _BAND_DEGENERACY_TOL
-            degenerate += int(np.sum(close & ((bands_x == i) | (bands_x == i + 1))))
-        return np.stack((u, v), axis=2), degenerate
-
     def _fs_pair_orbits(self, fs_pts: np.ndarray, fs_band_idx: np.ndarray, fs_weights: np.ndarray) -> Dict[str, Any]:
         """Half-FS sample and its mirror orbits modulo k -> -k."""
         n = len(fs_pts)
@@ -3682,7 +3965,7 @@ class RMFT_Solver:
         if resid > 1e-7:
             raise RuntimeError(f'mirror-transported Kramers frames are not invariant subspaces of H(k): residual={resid:.3e} eV')
 
-        tau_candidates = np.stack([self.Tau_nambu_channels[ax][c][:2 * _N_ORB, :2 * _N_ORB] for ax in _SPIN_AXES for c in range(_N_PAIR_SECTORS)])
+        tau_candidates = np.stack([self.Tau_nambu_channels[ax][c][:2 * _N_ORB, :2 * _N_ORB] for ax in _SPIN_AXES for c in range(_N_PAIR_SECTORS)] + [self.S_inter_nambu[ax][:2 * _N_ORB, :2 * _N_ORB] for ax in _SPIN_AXES])
         sublattice_swap = np.kron(_SIGMA_X.real, np.eye(_N_ORB))
         tau_candidates = np.concatenate((tau_candidates, np.einsum('ij,ajk->aik', sublattice_swap, tau_candidates, optimize=True)))
         sigma = np.zeros((len(W), 4, 2 * _N_ORB, 2 * _N_ORB), dtype=complex)
@@ -3696,15 +3979,14 @@ class RMFT_Solver:
         pair_data = {'sigma': sigma, 'pair': pair, 'left': left, 'size': group_sizes}
         return W, G, pair_data
 
-    def _pair_kernel_rows(self, h: np.ndarray, dH: np.ndarray, Q: float, g_J: float, Gamma_tau: float, V_JT_corr: float, group_frames: np.ndarray, pair_data: Dict[str, Any], grid_x: np.ndarray, orb: Dict[str, Any], V_cap: float) -> np.ndarray:
+    def _pair_kernel_rows(self, h: np.ndarray, dH: np.ndarray, Q: float, g_J: float, Gamma_tau: float, V_JT_corr: float, group_frames: np.ndarray, pair_data: Dict[str, Any], grid_x: np.ndarray, orb: Dict[str, Any], V_cap: float) -> Tuple[np.ndarray, Dict[str, Any]]:
         """RPA-dressed Cooper vertex with full-frame equal-share projection of unresolved multiplets."""
         group_frames = np.asarray(group_frames, dtype=complex)
         group_sizes = np.asarray(pair_data['size'], dtype=int)
         dH_x = dH[grid_x]
         q_idx = np.stack(np.meshgrid(np.arange(_HALF_NK + 1), np.arange(_HALF_NK + 1), indexing='ij'), axis=-1).reshape(-1, 2)
 
-        # --- raw (9 pseudospin + umklapp Q) susceptibility for pairing ---
-        # Spin leg at q; Q leg at q+(pi,pi), so no spurious same-q spin--JT cross.
+        # --- raw (12 spin + umklapp Q) susceptibility for pairing ---
         n_k = len(h)
         E, V = np.linalg.eigh(h)
         f = _fermi_function(E, self.kT)
@@ -3713,51 +3995,41 @@ class RMFT_Solver:
         P = (Vh @ dH) * tz
         R1 = Vh * tz
         R2 = dH @ V
-        spin = []
-        for c in range(_N_PAIR_SECTORS):
-            rows = np.asarray([2*c, 2*c+1, _N_ORB+2*c, _N_ORB+2*c+1], dtype=int)
-            T = np.stack([self.Tau_nambu_channels[ax][c][np.ix_(rows, rows)] for ax in _SPIN_AXES])
-            L = (Vh[:, None, :, rows] @ T[None]).reshape(n_k, 3 * 2 * _N_ORB, 4)
-            spin.append((L, rows))
-
+        Tspin = np.stack([self.Tau_nambu_channels[ax][c][:2 * _N_ORB, :2 * _N_ORB] for ax in _SPIN_AXES for c in range(_N_PAIR_SECTORS)] + [self.S_inter_nambu[ax][:2 * _N_ORB, :2 * _N_ORB] for ax in _SPIN_AXES])
+        Lspin = np.einsum('kmi,aij->kamj', Vh, Tspin, optimize=True)
         flat = np.arange(n_k, dtype=np.int64)
         inv = ((-(flat // _NK)) % _NK) * _NK + ((-flat) % _NK)
         shQ = self.shift_table[_HALF_NK, _HALF_NK]
-        chi0 = np.empty((len(q_idx), _N_SPIN_CHANNELS + 1, _N_SPIN_CHANNELS + 1), dtype=float)
+        chi0 = np.empty((len(q_idx), _N_RPA_SPIN_CHANNELS + 1, _N_RPA_SPIN_CHANNELS + 1), dtype=float)
         for iq, (nx, ny) in enumerate(q_idx):
             kq = self.shift_table[nx, ny]
             reps, counts = np.unique(np.stack((flat, inv[kq], shQ, shQ[inv[kq]])).min(axis=0), return_counts=True)
             pidx = kq[reps]
-            X = np.empty((_N_SPIN_CHANNELS + 1, len(reps), 2 * _N_ORB, 2 * _N_ORB), dtype=complex)
-            for c, (L, rows) in enumerate(spin):
-                tmp = L[reps] @ V[pidx][:, rows]
-                X[c:_N_SPIN_CHANNELS:_N_PAIR_SECTORS] = tmp.reshape(len(reps), 3, 2 * _N_ORB, 2 * _N_ORB).swapaxes(0, 1)
-            X[_N_SPIN_CHANNELS] = 0.5 * (P[reps] @ V[pidx] + R1[reps] @ R2[pidx]) / self.g_JT_bare
+            X = np.empty((_N_RPA_SPIN_CHANNELS + 1, len(reps), 2 * _N_ORB, 2 * _N_ORB), dtype=complex)
+            X[:_N_RPA_SPIN_CHANNELS] = np.einsum('kamj,kjn->akmn', Lspin[reps], V[pidx], optimize=True)
+            X[_N_RPA_SPIN_CHANNELS] = 0.5 * (P[reps] @ V[pidx] + R1[reps] @ R2[pidx]) / self.g_JT_bare
             w = np.maximum(_lehmann_kernel(f[reps], f[pidx], E[reps], E[pidx], _ETA_GRID_FLOOR * self.p.t0, self.kT), 0.0)
             w *= (0.5 * float(self.k_weights[0]) * counts)[:, None, None]
-            Y = (X * np.sqrt(w)).reshape(_N_SPIN_CHANNELS + 1, -1)
+            Y = (X * np.sqrt(w)).reshape(_N_RPA_SPIN_CHANNELS + 1, -1)
             chi0[iq] = Y.real @ Y.real.T + Y.imag @ Y.imag.T
         chi0 = 0.5 * (chi0 + chi0.swapaxes(1, 2))
 
-        # --- pseudospin exchange matrix at q (9x9), Jx and Jy kept separate ---
-        # Existing vertices are axis-major: index(alpha,c)=3*alpha+c. Jc is (channel,alpha,beta) — transpose the channel/axis map when embedding each intradoublet tensor into the matrix.
-        Jx, Jy = self.p.exchange_tensors(Q, g_J)
+        # --- full projected spin exchange matrix at q ---
+        Jx, Jy = self.p.exchange_tensors_rpa(Q, g_J)
         q = q_idx * (2.0 * np.pi / _NK)
         cx, cy = np.cos(q[:, 0]), np.cos(q[:, 1])
         far = (-4.0 * self.p.J2_over_J1 * cx * cy
             - 2.0 * self.p.J3_over_J1 * (np.cos(2.0 * q[:, 0]) + np.cos(2.0 * q[:, 1])))
-        Jc = (-2.0 * (cx[:, None, None, None] * Jx[None]
-                    + cy[:, None, None, None] * Jy[None])
-            + 0.5 * far[:, None, None, None] * (Jx + Jy)[None])
-        idx = np.arange(_N_SPIN_CHANNELS).reshape(3, _N_PAIR_SECTORS).T
-        J = np.zeros((len(q), _N_SPIN_CHANNELS, _N_SPIN_CHANNELS), dtype=float)
-        J[:, idx[:, :, None], idx[:, None, :]] = Jc
+        J = (-2.0 * (cx[:, None, None] * Jx[None] + cy[:, None, None] * Jy[None])
+            + 0.5 * far[:, None, None] * (Jx + Jy)[None])
         J = 0.5 * (J + J.swapaxes(1, 2))
 
-        # --- batched 10-channel RPA dressing (9 pseudospin + Q_umklapp) ---
+        # --- batched RPA dressing (12 spin + Q_umklapp) ---
         # C(q)=U+U chi_RPA U; the first U (instantaneous/direct exchange) is essential.
-        w, v = np.linalg.eigh(chi0[:, :_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS])
-        chi0[:, :_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] = (v * (w / np.maximum(1.0 + Gamma_tau * w, _MATH_EPS))[:, None, :]) @ v.swapaxes(1, 2)
+        chi0 = np.stack([
+            _moriya_damp_matrix(chi_row, self.p.spin_exchange_gram, Gamma_tau, _N_RPA_SPIN_CHANNELS)
+            for chi_row in chi0
+        ], axis=0)
         chi0 = 0.5 * (chi0 + chi0.swapaxes(1, 2))
 
         w_all, v_all = np.linalg.eigh(chi0)
@@ -3766,15 +4038,24 @@ class RMFT_Solver:
             projected = (v_all[neg] * np.maximum(w_all[neg], 0.0)[:, None, :]) @ v_all[neg].swapaxes(1, 2)
             chi0[neg] = 0.5 * (projected + projected.swapaxes(1, 2))
 
-        stoner_raw = np.max(np.linalg.eigvals(J @ chi0[:, :_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS]).real, axis=1)
-        scale = np.where(stoner_raw > _RPA_STONER_MAX, _RPA_STONER_MAX / np.maximum(stoner_raw, _RPA_STONER_MAX), 1.0)
-        chi0[:, :_N_SPIN_CHANNELS, :] *= scale[:, None, None]
-        chi0[:, _N_SPIN_CHANNELS:, :_N_SPIN_CHANNELS] *= scale[:, None, None]
-
         U_rpa = np.zeros_like(chi0)
-        U_rpa[:, :_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] = J
-        U_rpa[:, _N_SPIN_CHANNELS, _N_SPIN_CHANNELS] = V_JT_corr
-        M = np.eye(_N_SPIN_CHANNELS + 1)[None, :, :] - chi0 @ U_rpa
+        U_rpa[:, :_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS] = J
+        U_rpa[:, _N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS] = V_JT_corr
+        stoner_q = np.maximum(
+            np.max(np.linalg.eigvals(J @ chi0[:, :_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS]).real, axis=1),
+            np.max(np.linalg.eigvals(chi0 @ U_rpa).real, axis=1))
+        iq_max = int(np.argmax(np.where(np.isfinite(stoner_q), stoner_q, np.inf)))
+        stoner = float(stoner_q[iq_max])
+        q_max = q_idx[iq_max] * (2.0 * np.pi / _NK)
+        chi_scale = min(1.0, _RPA_STONER_CAP / max(stoner, _MATH_EPS))
+        if chi_scale < 1.0:
+            chi0 *= chi_scale
+            stoner_q = stoner_q * chi_scale
+            stoner_cap = float(np.max(stoner_q))
+            _scf_log('RPA-KERNEL-WARN', f"normal-state pairing kernel regularised: raw Stoner={stoner:.4f} at q={q_max.tolist()}, global χ₀ scale={chi_scale:.4f}, capped Stoner={stoner_cap:.4f}; the Δ-dressed SC-state RPA is checked separately")
+        pair_rpa_info = {'stoner_raw': float(stoner), 'chi0_scale': float(chi_scale), 'q_max': q_max.copy(), 'regularised': bool(chi_scale < 1.0)}
+
+        M = np.eye(_N_RPA_SPIN_CHANNELS + 1)[None, :, :] - chi0 @ U_rpa
         det = np.linalg.det(M)
         det_floor = np.maximum(_MATH_EPS, 1e-4 * np.linalg.norm(M, axis=(1, 2)))
         det_safe = np.where(np.abs(det) < det_floor, np.where(det < 0.0, -det_floor, det_floor), det)
@@ -3790,29 +4071,24 @@ class RMFT_Solver:
 
         C_half = U_rpa + U_rpa @ chiR @ U_rpa
         C_half = 0.5 * (C_half + C_half.swapaxes(1, 2))
-        C_half = C_half.reshape(_HALF_NK + 1, _HALF_NK + 1, _N_SPIN_CHANNELS + 1, _N_SPIN_CHANNELS + 1)
+        C_half = C_half.reshape(_HALF_NK + 1, _HALF_NK + 1, _N_RPA_SPIN_CHANNELS + 1, _N_RPA_SPIN_CHANNELS + 1)
         fold = np.minimum(np.arange(_NK), _NK - np.arange(_NK))
 
         # Full-grid C(q)=U+U chi_RPA U with the Q vertex on q+(pi,pi).
         C = C_half[fold[:, None], fold[None, :]].copy()
-        sx = np.append(np.repeat([-1.0, 1.0, -1.0], _N_PAIR_SECTORS),
-                    -1.0 if self.p.M_axis in ('x', 'z') else 1.0)
-        sy = np.append(np.repeat([1.0, -1.0, -1.0], _N_PAIR_SECTORS),
-                    -1.0 if self.p.M_axis in ('y', 'z') else 1.0)
+        sx = np.concatenate((np.repeat([-1.0, 1.0, -1.0], _N_PAIR_SECTORS), [-1.0, 1.0, -1.0], [-1.0 if self.p.M_axis in ('x', 'z') else 1.0]))
+        sy = np.concatenate((np.repeat([1.0, -1.0, -1.0], _N_PAIR_SECTORS), [1.0, -1.0, -1.0], [-1.0 if self.p.M_axis in ('y', 'z') else 1.0]))
         C[_HALF_NK + 1:] *= np.outer(sx, sx)
         C[:, _HALF_NK + 1:] *= np.outer(sy, sy)
 
         reps = orb['reps']
         n_rep, n_x = len(reps), len(group_frames)
-        T9 = np.stack([
-            self.Tau_nambu_channels[ax][c][:2 * _N_ORB, :2 * _N_ORB]
-            for ax in _SPIN_AXES for c in range(_N_PAIR_SECTORS)
-        ])
+        Tspin = np.stack([self.Tau_nambu_channels[ax][c][:2 * _N_ORB, :2 * _N_ORB] for ax in _SPIN_AXES for c in range(_N_PAIR_SECTORS)] + [self.S_inter_nambu[ax][:2 * _N_ORB, :2 * _N_ORB] for ax in _SPIN_AXES])
         # The vectorised 2x2 specialization is used only when both legs are isolated.
         U_fast = group_frames[:, :, :2].copy()
         U_fast[group_sizes > 2] = 0.0
         Uh = U_fast[reps].conj().swapaxes(1, 2)
-        Ls = _project_one_body_operators(U_fast[reps], T9)
+        Ls = _project_one_body_operators(U_fast[reps], Tspin)
         L_spin = np.stack([Ls, Ls * tz], axis=1)
         LQ = Uh @ dH_x[reps]
         L_Q1 = np.stack([LQ * tz, LQ], axis=1)
@@ -3828,14 +4104,14 @@ class RMFT_Solver:
         for lo in range(0, n_rep, chunk):
             sl = slice(lo, min(lo + chunk, n_rep))
             nc = sl.stop - lo
-            MM = np.empty((nc, 2, _N_SPIN_CHANNELS + 1, 2, n_x, 2), dtype=complex)
-            MM[:, :, :_N_SPIN_CHANNELS] = (L_spin[sl].reshape(-1, 2 * _N_ORB) @ Ux
-            ).reshape(nc, 2, _N_SPIN_CHANNELS, 2, n_x, 2)
-            MM[:, :, _N_SPIN_CHANNELS] = 0.5 * (
+            MM = np.empty((nc, 2, _N_RPA_SPIN_CHANNELS + 1, 2, n_x, 2), dtype=complex)
+            MM[:, :, :_N_RPA_SPIN_CHANNELS] = (L_spin[sl].reshape(-1, 2 * _N_ORB) @ Ux
+            ).reshape(nc, 2, _N_RPA_SPIN_CHANNELS, 2, n_x, 2)
+            MM[:, :, _N_RPA_SPIN_CHANNELS] = 0.5 * (
                 (L_Q1[sl].reshape(-1, 2 * _N_ORB) @ Ux)
                 + (L_Q2[sl].reshape(-1, 2 * _N_ORB) @ dUx)
             ).reshape(nc, 2, 2, n_x, 2) / self.g_JT_bare
-            MM = MM.transpose(0, 4, 1, 2, 3, 5).reshape(nc, n_x, 2, _N_SPIN_CHANNELS + 1, 4)
+            MM = MM.transpose(0, 4, 1, 2, 3, 5).reshape(nc, n_x, 2, _N_RPA_SPIN_CHANNELS + 1, 4)
             r_ix, r_iy = ix[reps[sl]][:, None], iy[reps[sl]][:, None]
 
             for n in (0, 1):
@@ -3844,8 +4120,8 @@ class RMFT_Solver:
                     Cq = C[(sign * ix[None, :] - r_ix + n * _HALF_NK) % _NK,
                         (sign * iy[None, :] - r_iy + n * _HALF_NK) % _NK]
                     Z = Mn.swapaxes(2, 3) @ (Cq @ Mc)
-                    Z_spin = Mn[:, :, :_N_SPIN_CHANNELS].swapaxes(2, 3) @ (Cq[:, :, :_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] @ Mc[:, :, :_N_SPIN_CHANNELS])
-                    Z_QQ = Cq[:, :, _N_SPIN_CHANNELS, _N_SPIN_CHANNELS, None, None] * (Mn[:, :, _N_SPIN_CHANNELS, :, None] * Mc[:, :, _N_SPIN_CHANNELS, None, :])
+                    Z_spin = Mn[:, :, :_N_RPA_SPIN_CHANNELS].swapaxes(2, 3) @ (Cq[:, :, :_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS] @ Mc[:, :, :_N_RPA_SPIN_CHANNELS])
+                    Z_QQ = Cq[:, :, _N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS, None, None] * (Mn[:, :, _N_RPA_SPIN_CHANNELS, :, None] * Mc[:, :, _N_RPA_SPIN_CHANNELS, None, :])
 
                     scale = np.minimum(1.0, 2.0 * V_cap / np.maximum(np.linalg.norm(Z, axis=(2, 3)), 1e-300))[:, :, None]
                     for part, Zp in enumerate((Z_spin, Z_QQ, Z - Z_spin - Z_QQ)):
@@ -3879,7 +4155,7 @@ class RMFT_Solver:
             Wr = group_frames[row_r, :, :dr]
             Wx = group_frames[ixx, :, :dx]
             Uh_full = Wr.conj().T
-            Ls_full = np.einsum('ai,cij->caj', Uh_full, T9, optimize=True)
+            Ls_full = np.einsum('ai,cij->caj', Uh_full, Tspin, optimize=True)
             LQ_full = Uh_full @ dH_x[row_r]
             dUx_full = dH_x[ixx] @ Wx
             Arow = pair_data['left'][row_r, :, :dr, :dr]
@@ -3895,11 +4171,11 @@ class RMFT_Solver:
                                 + (Uh_full * tz[None, :]) @ dUx_full) / self.g_JT_bare
                 else:
                     MQ = 0.5 * (LQ_full @ Wx + Uh_full @ dUx_full) / self.g_JT_bare
-                Mfull = np.empty((10, dr, dx), dtype=complex)
-                Mfull[:_N_SPIN_CHANNELS] = Mspin
-                Mfull[_N_SPIN_CHANNELS] = MQ
-                Mflat = Mfull.reshape(10, dr * dx)
-                Mspin_flat = Mspin.reshape(_N_SPIN_CHANNELS, dr * dx)
+                Mfull = np.empty((_N_RPA_SPIN_CHANNELS + 1, dr, dx), dtype=complex)
+                Mfull[:_N_RPA_SPIN_CHANNELS] = Mspin
+                Mfull[_N_RPA_SPIN_CHANNELS] = MQ
+                Mflat = Mfull.reshape(_N_RPA_SPIN_CHANNELS + 1, dr * dx)
+                Mspin_flat = Mspin.reshape(_N_RPA_SPIN_CHANNELS, dr * dx)
                 mq = MQ.reshape(-1)
 
                 for sign in (1, -1):
@@ -3907,9 +4183,8 @@ class RMFT_Solver:
                     qy = (sign * xiy - riy + n * _HALF_NK) % _NK
                     Cq = C[qx, qy]
                     Z = Mflat.T @ (Cq @ Mflat.conj())
-                    Zspin = Mspin_flat.T @ (Cq[:_N_SPIN_CHANNELS, :_N_SPIN_CHANNELS] @ Mspin_flat.conj())
-                    Zqq = Cq[_N_SPIN_CHANNELS, _N_SPIN_CHANNELS] * np.outer(mq, mq.conj())
-                    Z4 = Z.reshape(dr, dx, dr, dx)
+                    Zspin = Mspin_flat.T @ (Cq[:_N_RPA_SPIN_CHANNELS, :_N_RPA_SPIN_CHANNELS] @ Mspin_flat.conj())
+                    Zqq = Cq[_N_RPA_SPIN_CHANNELS, _N_RPA_SPIN_CHANNELS] * np.outer(mq, mq.conj())
                     scale = min(1.0, 2.0 * V_cap / max(float(np.linalg.norm(Z)) / np.sqrt(gr * gx), 1e-300))
                     for part, Zp in enumerate((Zspin, Zqq, Z - Zspin - Zqq)):
                         K4 = ((0.5 if n == 1 else -0.5) * scale
@@ -3923,7 +4198,7 @@ class RMFT_Solver:
         scale = max(float(np.max(np.abs(acc.real), initial=0.0)), 1e-300)
         if imag > 1e-7 * scale:
             raise RuntimeError(f'band-basis pairing vertex is not real in the Kramers gauge (imag/real={imag/scale:.3e})')
-        return acc.real
+        return acc.real, pair_rpa_info
 
     def _solve_pair_sector(self, key: tuple, acc: np.ndarray, group_frames: np.ndarray, pair_data: Dict[str, Any], G: List[np.ndarray], orb: Dict[str, Any], g_ch: np.ndarray, Ngram: np.ndarray, sd_exact: bool, g_union: Optional[np.ndarray] = None) -> Dict[str, Any]:
         """Solve one (p,mx,my) sector using the common four-component pair basis.
@@ -3997,12 +4272,11 @@ class RMFT_Solver:
         Lw = np.repeat(np.sqrt(wr), 4)
         Rw = np.repeat(np.sqrt(W[reps] / orbit_size), 4)
         H = Zbasis.T @ ((Lw[:, None] * A * Rw[None, :]) @ Zbasis)
-        asym = float(np.max(np.abs(H - H.T)) / max(float(np.max(np.abs(H))), 1e-300)) if H.size else 0.0
         H = 0.5 * (H + H.T)
-        out = {'key': key, 'lambda': np.nan, 'lambda2': np.nan, 'asym': asym,
+        out = {'lambda': np.nan, 'lambda2': np.nan,
                'sd': np.full(2, np.nan), 'sd_defect': np.nan, 'C': np.zeros(3),
-               'live': np.zeros(g_ch.shape[2], dtype=bool), 'lambda_ch': np.nan,
-               'jt_lambda': 0.0, 'sd_jt': np.full(2, np.nan), 'psi': np.zeros(n_x),
+               'live': np.zeros(g_ch.shape[2], dtype=bool),
+               'jt_lambda': 0.0, 'sd_jt': np.full(2, np.nan),
                'resolved': 0.0, 'resolved_all': np.nan, 'deg': 0,
                'V': np.zeros((0, 0), dtype=complex), 'S': np.zeros((0, 0), dtype=complex),
                'vraw': np.zeros(0, dtype=complex), 'frac': np.zeros(0), 'rank': 0, 'cond': float('inf')}
@@ -4032,7 +4306,6 @@ class RMFT_Solver:
         C_top = np.asarray([[float(np.sum(wr[:, None] * g_top[i] * np.einsum('rxab,x,xb->ra', Kp[j], W, psi_top[i], optimize=True)))
                              for j in range(3)] for i in range(d_top)])
         out['C'] = C_top.mean(axis=0)
-        out['psi'] = np.linalg.norm(psi_top[-1], axis=1)
 
         if sd_exact and mx == my and orb['swap'] is not None:
             y, sy = orb['swap']
@@ -4079,13 +4352,12 @@ class RMFT_Solver:
                 cu = 2.0 * np.einsum('r,rai,dra->id', wr, gu[reps].conj(), g_top, optimize=True)
                 out['resolved_all'] = float(np.clip(np.trace(cu.conj().T @ (_gram_factors(Su)[0] @ cu)).real / (2.0 * d_top), 0.0, 1.0))
 
-        g = np.asarray(g_ch, dtype=complex)
-        norm = 2.0 * np.einsum('x,xaj,xaj->j', W, g.conj(), g, optimize=True).real
+        norm = 2.0 * np.einsum('x,xaj,xaj->j', W, g_ch.conj(), g_ch, optimize=True).real
         live = norm > 1e-12 * 2.0 * float(W.sum())
         out['live'] = live
         if not np.any(live):
             return out
-        g = g[:, :, live]
+        g = g_ch[:, :, live]
         S = 2.0 * np.einsum('x,xai,xaj->ij', W, g.conj(), g, optimize=True)
         gr = g[reps]
         Kg = np.einsum('prxab,x,xbj->praj', Kp, W, g, optimize=True)
@@ -4093,8 +4365,8 @@ class RMFT_Solver:
         B = 0.5 * (B + B.conj().swapaxes(1, 2))
         CP = 2.0 * np.einsum('r,rai,dra->id', wr, gr.conj(), g_top, optimize=True)
         Nlive = np.asarray(Ngram, dtype=complex)[np.ix_(live, live)]
-        V, metric_diag = _physical_metric_vertex(S, B.sum(axis=0), Nlive)
-        Splus, _, _, rank, cond = _gram_factors(S)
+        V = _physical_metric_vertex(S, B.sum(axis=0), Nlive)
+        Splus, _, _, rank, _ = _gram_factors(S)
         SP = Splus @ CP
         Acov = 0.5 * CP.conj().T @ SP
         Acov = 0.5 * (Acov + Acov.conj().T)
@@ -4109,20 +4381,14 @@ class RMFT_Solver:
         pivot = int(np.argmax(np.maximum(np.diag(P_library).real, 0.0)))
         pivot_norm = math.sqrt(max(float(P_library[pivot, pivot].real), 0.0))
         if pivot_norm > 1e-14:
-            c_best = P_top @ SP[pivot, :].conj() / pivot_norm
             vraw = P_library[:, pivot] / pivot_norm
         else:
-            c_best = np.zeros(d_top, dtype=complex)
             vraw = np.zeros(SP.shape[0], dtype=complex)
-        if d_top > 1:
-            psi_best = _local_amplitude(np.tensordot(c_best, g_top, axes=1))
-            out['psi'] = np.linalg.norm(psi_best, axis=1)
         sq = np.sqrt(np.maximum(np.diag(S).real, 0.0))
         frac = np.sqrt(np.sum(np.abs(sq[:, None] * SP) ** 2, axis=1))
         frac /= max(float(frac.sum()), 1e-300)
         out.update({'S': S, 'V': V, 'vraw': vraw, 'frac': frac, 'resolved': resolved,
-                    'lambda_ch': float(np.max(np.linalg.eigvals(V @ S).real)) if V.size else 0.0,
-                    'rank': int(rank), 'cond': float(cond), 'metric': metric_diag})
+                    'rank': int(rank)})
         return out
 
     def _fs_signed_pair_amplitudes(self, fs_pts: np.ndarray, fs_idx: np.ndarray, fs_band_idx: np.ndarray, fs_weights: np.ndarray, h_fs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any], np.ndarray, List[np.ndarray], Dict[str, Any], Dict[str, Any]]:
@@ -4186,9 +4452,7 @@ class RMFT_Solver:
             Delta_retard = 0.0
 
         K_denom = self._K_bare + Delta_retard * self.p.M_eff / _JT_PHONON_EV2_CONST
-        F_cluster = self.compute_cluster_free_energy(
-            target_doping, M, Q, Delta_vec, Quad67, mu0, g_t, g_J,
-            K_denom, Q_Eg2, vertex_cache)
+        F_cluster = self.compute_cluster_free_energy(target_doping, M, Q, Delta_vec, Quad67, mu0, g_t, g_J, K_denom, Q_Eg2, vertex_cache)
         V_JT_corr = F_cluster['V_JT_corr']
         mu_state, n_state = self._find_mu_for_density(target_doping, M, Q, Delta_vec, Quad67, mu0, g_t, g_J)
         F_can = self._canonical_free_energy(target_doping, M, Q, Delta_vec, Quad67, mu_state, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache, mu_n=(mu_state, n_state))
@@ -4215,7 +4479,7 @@ class RMFT_Solver:
         if np.any((fs_band_idx < 0) | (fs_band_idx >= _N_BAND_GAP)):
             raise IndexError('FS normal-band index is outside the signed-energy band range')
 
-        (tq_ok, perm_sw, closed_sw, closed_inv, closed_mx, closed_my, weight_asym, fs_boundary_frac) = _check_fs_closure(fs_pts, fs_weights, fs_band_idx)
+        (_, perm_sw, closed_sw, *_) = _check_fs_closure(fs_pts, fs_weights, fs_band_idx)
         fs_closed_swap = bool(
             closed_sw and float(np.max(np.abs(fs_weights - fs_weights[perm_sw])))
             <= _ODD_VTX_TOL * max(float(np.max(fs_weights)), 1e-300))
@@ -4243,7 +4507,7 @@ class RMFT_Solver:
         frame_k, frame_m, xi_normal, band_info = _normal_band_frames_from_bdg(H0)
         psym = self._pair_symmetry()
         templates = np.asarray(psym['templates'], dtype=complex)
-        N_offshell_branch, offshell_metric_info = _full_bz_pair_cooper_gram(
+        N_offshell_branch, _ = _full_bz_pair_cooper_gram(
             frame_k, frame_m, xi_normal,
             np.asarray(band_info['xi_minus_k'], dtype=float),
             np.asarray(band_info['degenerate_link_k'], dtype=bool),
@@ -4253,13 +4517,11 @@ class RMFT_Solver:
         # Keep the complete 2x2 projected Kramers pair matrices. In particular, a zero singlet component does not kill a pure-triplet odd channel.
         g_fs, g_half_branch, orb, group_frames, mirror_frames, pair_data, psym = self._fs_signed_pair_amplitudes(fs_pts, fs_idx, fs_band_idx, fs_weights, h[fs_idx])
 
-        # C(q)=U+U chi_RPA U.  The 10th operator is the JT vertex at q+Q, so the spin--JT interference enters only through the Umklapp leg.
+        # C(q)=U+U chi_RPA U; the final operator is the JT vertex at q+Q.
         H_half = np.asarray(orb['H'], dtype=int)
-        acc = self._pair_kernel_rows(h, dH, Q, g_J, Gamma_tau, V_JT_corr, group_frames, pair_data, fs_idx[H_half], orb, V_cap)
+        acc, pair_kernel_rpa = self._pair_kernel_rows(h, dH, Q, g_J, Gamma_tau, V_JT_corr, group_frames, pair_data, fs_idx[H_half], orb, V_cap)
 
-        N_fs = len(fs_pts)
         n_sector = len(_PAIR_SECTORS)
-        n_half = len(H_half)
 
         # Gauge-invariant normal-state orbital weights: sum the complete projector of every signed-energy multiplet, then divide by its dimension.
         _groups_k = _degenerate_band_groups(np.asarray(band_info['degenerate_link_k'], dtype=bool))
@@ -4286,7 +4548,6 @@ class RMFT_Solver:
         deg_rows = int(np.sum(_deg_shell))
         _shell_weight = _bdy_weight[:, None] * _thermal * _shell
         _deg_weight = _bdy_weight[:, None] * _thermal * _deg_shell
-        deg_weight_frac = float(np.sum(_deg_weight) / max(float(np.sum(_shell_weight)), 1e-300)) if deg_rows else 0.0
 
         # Exact diagonal-mirror splitting is meaningful only in the C4-covariant normal state.  The (+,+,+) sector is A1g (sigma_d even) / B1g (odd).
         sd_exact = bool(
@@ -4297,23 +4558,25 @@ class RMFT_Solver:
         V_irrep_branch = np.zeros((_N_GAP_BRANCHES, _N_BRANCH_IRREP, _N_BRANCH_IRREP), dtype=complex)
         S_irrep_branch = np.zeros_like(V_irrep_branch)
         sector_lambda_branch = np.full((_N_GAP_BRANCHES, n_sector), np.nan)
+        sector_lambda_ug_branch = np.full((_N_GAP_BRANCHES, n_sector), np.nan)   # same K_eff with ONE uniform Cooper-leg factor (max block g): isolates the effect of the class-dependent g
         sector_lambda2_branch = np.full_like(sector_lambda_branch, np.nan)
-        sector_psi_branch = np.zeros((_N_GAP_BRANCHES, n_sector, n_half), dtype=float)
+        sector_lambda_full_branch = np.full_like(sector_lambda_branch, np.nan)
         sector_vraw_branch = np.zeros((_N_GAP_BRANCHES, n_sector, _N_BRANCH_IRREP), dtype=complex)
         sector_frac_branch = np.zeros((_N_GAP_BRANCHES, n_sector, _N_BRANCH_IRREP), dtype=float)
         sector_resolved_branch = np.zeros((_N_GAP_BRANCHES, n_sector), dtype=float)
         sector_C_branch = np.zeros((_N_GAP_BRANCHES, n_sector, 3), dtype=float)
-        sector_gram_rank_branch = np.zeros((_N_GAP_BRANCHES, n_sector), dtype=int)
         sector_jt_lambda_branch = np.full((_N_GAP_BRANCHES, n_sector), np.nan)
         sector_sd_lambda_branch = np.full((_N_GAP_BRANCHES, n_sector, 2), np.nan)
         sector_sd_jt_branch = np.full_like(sector_sd_lambda_branch, np.nan)
         sector_sd_defect_branch = np.full((_N_GAP_BRANCHES, n_sector), np.nan)
         sector_deg_branch = np.zeros((_N_GAP_BRANCHES, n_sector), dtype=int)
+        sector_gram_rank_branch = np.zeros((_N_GAP_BRANCHES, n_sector), dtype=int)
         sector_resolved_all = np.full(n_sector, np.nan)
-        gram_info = {}
         # channel amplitudes of all independent orbital pair blocks per sector: the library coverage of a sector is the span of the union of all orbital pair blocks
         g_union_by_sector = [np.concatenate([g_half_branch[b][:, :, np.asarray(psym['branch_cols'][b][key], dtype=int)]
                                              for b in range(_N_GAP_BRANCHES)], axis=2) for key in _PAIR_SECTORS]
+        g_Delta_s, g_Delta_ad, g_Delta_bd = self.estimate_gutzwiller_factors_occupation_based(target_doping, M, Q, Quad67, mu, g_t, g_J)
+        g_pair_branch = _block_gutzwiller_branch_vectors(g_Delta_s, g_Delta_ad, g_Delta_bd, g_t)
 
         for branch in range(_N_GAP_BRANCHES):
             for si, key in enumerate(_PAIR_SECTORS):
@@ -4323,15 +4586,13 @@ class RMFT_Solver:
                 result = self._solve_pair_sector(key, acc, group_frames, pair_data, mirror_frames, orb, g_ch, Ngram, sd_exact,
                                                  g_union=g_union_by_sector[si] if branch == 0 else None)
                 sector_deg_branch[branch, si] = result['deg']
+                sector_gram_rank_branch[branch, si] = result['rank']
                 if branch == 0:
                     sector_resolved_all[si] = result['resolved_all']
 
-                sector_lambda_branch[branch, si] = result['lambda']
-                sector_lambda2_branch[branch, si] = result['lambda2']
-                sector_psi_branch[branch, si] = result['psi']
+                sector_lambda_full_branch[branch, si] = result['lambda']
                 sector_resolved_branch[branch, si] = result['resolved']
                 sector_C_branch[branch, si] = result['C']
-                sector_gram_rank_branch[branch, si] = result['rank']
                 sector_jt_lambda_branch[branch, si] = result['jt_lambda']
                 sector_sd_lambda_branch[branch, si] = result['sd']
                 sector_sd_jt_branch[branch, si] = result['sd_jt']
@@ -4342,22 +4603,30 @@ class RMFT_Solver:
                     ix = np.ix_(live_cols, live_cols)
                     V_irrep_branch[branch][ix] = result['V']
                     S_irrep_branch[branch][ix] = result['S']
-                    sector_vraw_branch[branch, si, live_cols] = result['vraw']
-                    sector_frac_branch[branch, si, live_cols] = result['frac']
-                    gram_info[(branch, key)] = {
-                        'rank': int(result['rank']),
-                        'size': int(live_cols.size),
-                        'cond': float(result['cond']),
-                        **result.get('metric', {}),
-                    }
+                    g_live = g_pair_branch[branch, live_cols]
+                    V_eff = result['V'] * np.sqrt(np.outer(g_live, g_live))
+                    se, su = np.linalg.eigh(0.5 * (result['S'] + result['S'].conj().T))
+                    keep = se > _GRAM_RCOND * max(float(se[-1]), _MATH_EPS)
+                    S_sqrt = (su[:, keep] * np.sqrt(se[keep])) @ su[:, keep].conj().T
+                    S_inv_sqrt = (su[:, keep] / np.sqrt(se[keep])) @ su[:, keep].conj().T
+                    K_eff = S_sqrt @ V_eff @ S_sqrt
+                    K_eff = 0.5 * (K_eff + K_eff.conj().T)
+                    ew, ev = np.linalg.eigh(K_eff)
+                    K_ug = S_sqrt @ (result['V'] * float(np.max(g_live))) @ S_sqrt
+                    sector_lambda_ug_branch[branch, si] = float(np.linalg.eigvalsh(0.5 * (K_ug + K_ug.conj().T))[-1])
+                    sector_lambda_branch[branch, si] = float(ew[-1])
+                    sector_lambda2_branch[branch, si] = float(ew[-2]) if ew.size > 1 else np.nan
+                    mode = S_inv_sqrt @ ev[:, -1]
+                    mode /= max(float(np.abs(mode).sum()), 1e-300)
+                    sector_vraw_branch[branch, si, live_cols] = mode
+                    sector_frac_branch[branch, si, live_cols] = np.abs(mode)
                 else:
-                    gram_info[(branch, key)] = {'rank': 0, 'size': 0, 'cond': float('inf')}
+                    pass
 
         # Every pair-symmetry block is kept separate.  Triplet (p=-1) blocks are valid even when their singlet trace vanishes identically.
         valid_by_branch = []
         lambda_by_branch = np.full(_N_GAP_BRANCHES, -np.inf, dtype=float)
         lead_sector_by_branch = np.full(_N_GAP_BRANCHES, -1, dtype=int)
-        sector_drives_branch = np.zeros((_N_GAP_BRANCHES, n_sector), dtype=bool)
         for branch in range(_N_GAP_BRANCHES):
             valid = [si for si in range(n_sector)
                      if sector_gram_rank_branch[branch, si] > 0
@@ -4367,34 +4636,24 @@ class RMFT_Solver:
                 si = max(valid, key=lambda j: sector_lambda_branch[branch, j])
                 lead_sector_by_branch[branch] = int(si)
                 lambda_by_branch[branch] = float(sector_lambda_branch[branch, si])
-                sector_drives_branch[branch, valid] = True
 
-        active_pairs = [(branch, si) for branch in range(_N_GAP_BRANCHES)
-                        for si in valid_by_branch[branch]]
-        if not active_pairs:
-            raise RuntimeError(
-                'No pairing sector has a nonzero signed singlet/triplet band projection.')
         leading_branch = int(np.argmax(lambda_by_branch))
         si_lead = int(lead_sector_by_branch[leading_branch])
-        if si_lead < 0:
-            raise RuntimeError('No valid leading (p,mx,my) pairing sector was found.')
         lambda_lin_max = float(lambda_by_branch[leading_branch])
-        lambda_lin_max_all = float(max(sector_lambda_branch[b, si] for b, si in active_pairs))
         
-        sector_lambda_fs = np.full(n_sector, np.nan)
+        sector_lambda_full = np.full(n_sector, np.nan)
         for si in range(n_sector):
-            finite = sector_lambda_branch[:, si][np.isfinite(sector_lambda_branch[:, si])]
+            finite = sector_lambda_full_branch[:, si][np.isfinite(sector_lambda_full_branch[:, si])]
             if finite.size:
-                sector_lambda_fs[si] = float(finite.max())
-        sector_uncovered = np.isfinite(sector_lambda_fs) & ~(sector_resolved_all >= _SECTOR_COVERED_MIN)
+                sector_lambda_full[si] = float(finite.max())
+        sector_uncovered = np.isfinite(sector_lambda_full) & ~(sector_resolved_all >= _SECTOR_COVERED_MIN)
         lambda_uncovered_max, uncovered_sector = 0.0, None
+        covered_fs = sector_lambda_full[sector_resolved_all >= _SECTOR_COVERED_MIN]
+        lambda_lin_max_FS = float(np.max(covered_fs)) if covered_fs.size else 0.0
         if np.any(sector_uncovered):
-            si_unc = int(np.flatnonzero(sector_uncovered)[np.argmax(sector_lambda_fs[sector_uncovered])])
-            lambda_uncovered_max, uncovered_sector = float(sector_lambda_fs[si_unc]), _PAIR_SECTORS[si_unc]
-            lambda_lin_max_all = max(lambda_lin_max_all, lambda_uncovered_max)
-        branch_sector_pair = max(active_pairs, key=lambda bs: sector_lambda_branch[bs[0], bs[1]])
+            si_unc = int(np.flatnonzero(sector_uncovered)[np.argmax(sector_lambda_full[sector_uncovered])])
+            lambda_uncovered_max, uncovered_sector = float(sector_lambda_full[si_unc]), _PAIR_SECTORS[si_unc]
         leading_sector = _PAIR_SECTORS[si_lead]
-        leading_sector_all = _PAIR_SECTORS[int(branch_sector_pair[1])]
 
         # Near-degenerate sectors seed each independent pair branch in its own (band,harmonic) basis, without combining orthogonal triplet components.
         seed_w_branch = np.zeros((_N_GAP_BRANCHES, n_sector), dtype=float)
@@ -4407,7 +4666,7 @@ class RMFT_Solver:
             for si in valid_by_branch[branch]:
                 lam_si = float(sector_lambda_branch[branch, si])
                 if lam_b > 0.0 and lam_si > 0.0 and lam_si >= _SECTOR_NEAR_FRAC * lam_b:
-                    seed_w_branch[branch, si] = (lam_si / lam_b * sector_resolved_branch[branch, si])
+                    seed_w_branch[branch, si] = lam_si / lam_b
             frac_b = np.sum(
                 seed_w_branch[branch, :, None] * sector_frac_branch[branch], axis=0)
             frac_norm = float(frac_b.sum())
@@ -4435,31 +4694,17 @@ class RMFT_Solver:
         # B1g is sigma_d-odd inside the (+,+,+) pair sector; A1g is even.
         b1g_sector = _PAIR_SECTORS.index((1, 1, 1))
         lambda_JT_B1g_full = float(sector_sd_jt_branch[leading_branch, b1g_sector, 1])
-        if not np.isfinite(lambda_JT_B1g_full):
-            lambda_JT_B1g_full = float(sector_jt_lambda_branch[leading_branch, b1g_sector])
-        if not np.isfinite(lambda_JT_B1g_full):
-            lambda_JT_B1g_full = 0.0
-
-        S_cond = max(
-            (float(v['cond']) for v in gram_info.values()
-             if np.isfinite(v.get('cond', np.nan))), default=1.0)
 
         E_k_cache = self._get_chi0_norm_cache(M, Q, Quad67, mu, g_t, g_J, vbdg)
         rp_q0 = self._rpa_closure(M, Q, zD, Quad67, mu, g_t, g_J, np.zeros(2), Gamma_tau, V_JT_corr, E_k_cache, apply_diamagnetic_QQ=True)
         rp_afm = self._rpa_closure(M, Q, zD, Quad67, mu, g_t, g_J, np.array([np.pi, np.pi]), Gamma_tau, V_JT_corr, E_k_cache, apply_diamagnetic_QQ=True)
 
-        # Self-scattering diagnostic from the exact band-pair rows.
-        V_self_diag = acc.sum(axis=0)[np.arange(len(orb['reps'])), orb['reps'], 0].copy()
-        sector_drives = sector_drives_branch[leading_branch].copy()
-
         return {
             'M': np.asarray(M, dtype=float).copy(),
             'Q': float(Q),
             'Quad67': np.asarray(Quad67, dtype=complex).copy(),
-            'fs_pts': fs_pts,
             'vF_arr': vF_arr,
             'fs_idx': np.asarray(fs_idx, dtype=int),
-            'fs_band_idx': np.asarray(fs_band_idx, dtype=int),
             'fs_weights': np.asarray(fs_weights, dtype=float),
             'fs_doublet_weights': fs_doublet_weights,
             'g_fs': g_fs,
@@ -4467,63 +4712,47 @@ class RMFT_Solver:
             'V_irrep_branch': V_irrep_branch,
             'S_irrep': S_irrep,
             'S_irrep_branch': S_irrep_branch,
-            'gram_info': gram_info,
-            'offshell_metric_info': offshell_metric_info,
             'sym_lin': _PAIR_BASIS_NAMES[leading_branch * _N_BRANCH_IRREP + int(np.argmax(np.abs(sector_vraw[si_lead])))],
             'sym_lin_harmonic': _IRREP_NAMES[int(_PAIR_BASIS_HARMONIC[leading_branch * _N_BRANCH_IRREP + int(np.argmax(np.abs(sector_vraw[si_lead])))])],
             'frac_seed': frac_seed,
-            'frac_seed_branch': frac_seed_branch,
             'frac_seed_signed_branch': frac_seed_signed_branch,
-            'seed_w_branch': seed_w_branch,
-            'resolved_weight': float(sector_resolved[si_lead]),
             'unresolved_weight': float(1.0 - sector_resolved[si_lead]),
-            'resolved_weight_all': float(sector_resolved_all[si_lead]),
             'lambda_lin_max': lambda_lin_max,
-            'lambda_lin_max_all': lambda_lin_max_all,
-            'lambda_uncovered_max': lambda_uncovered_max,
+            'lambda_lin_max_FS': float(lambda_lin_max_FS),
+            'lambda_lin_max_uniform_g': (float(np.nanmax(sector_lambda_ug_branch)) if np.any(np.isfinite(sector_lambda_ug_branch)) else float('nan')),
+            'sector_lambda_full': sector_lambda_full,
+            'sector_lambda_full_branch': sector_lambda_full_branch,
+            'lambda_uncovered_max': float(lambda_uncovered_max),
+            'pair_kernel_rpa': pair_kernel_rpa,
             'uncovered_sector': uncovered_sector,
-            'lambda_uncovered_exceeds': bool(lambda_uncovered_max > lambda_lin_max),
-            'sector_lambda_fs': sector_lambda_fs,
-            'sector_uncovered': sector_uncovered,
+            'lambda_uncovered_exceeds': bool(lambda_uncovered_max > lambda_lin_max_FS),
             'sector_resolved_all': sector_resolved_all,
             'sector_deg_branch': sector_deg_branch,
             'lambda_lin_max_by_branch': np.where(np.isfinite(lambda_by_branch), lambda_by_branch, 0.0),
             'V_JT_corr': float(V_JT_corr),
-            'S_cond': float(S_cond),
             'sector_lambda': sector_lambda,
             'sector_lambda_branch': sector_lambda_branch,
             'sector_lambda2_branch': sector_lambda2_branch,
-            'sector_psi_branch': sector_psi_branch,
             'sector_C_branch': sector_C_branch,
             'sector_frac_branch': sector_frac_branch,
-            'sector_vraw': sector_vraw,
             'sector_vraw_branch': sector_vraw_branch,
             'sector_resolved_branch': sector_resolved_branch,
-            'sector_gram_rank_branch': sector_gram_rank_branch,
-            'sector_jt_lambda_branch': sector_jt_lambda_branch,
             'sector_sd_lambda_branch': sector_sd_lambda_branch,
-            'sector_sd_jt_branch': sector_sd_jt_branch,
             'sector_sd_defect_branch': sector_sd_defect_branch,
             'sector_member_cols_branch': psym['branch_cols'],
             'branch_channel_sector': psym['branch_channel_sector'],
             'lambda_JT_B1g_full': float(lambda_JT_B1g_full),
             'leading_sector': leading_sector,
-            'leading_sector_all': leading_sector_all,
             'leading_branch': leading_branch,
             'leading_sector_by_branch': lead_sector_by_branch,
-            'sector_drives_branch': sector_drives_branch,
-            'V_self_diag': V_self_diag,
+            'V_self_diag': acc.sum(axis=0)[np.arange(len(orb['reps'])), orb['reps'], 0].copy(),
             'xi_normal': xi_normal.copy(),
             'deg_rows': deg_rows,
-            'deg_weight_frac': deg_weight_frac,
-            'fs_closed_inv': bool(closed_inv),
-            'fs_closed_mx': bool(closed_mx),
-            'fs_closed_my': bool(closed_my),
+            'deg_weight_frac': float(np.sum(_deg_weight) / max(float(np.sum(_shell_weight)), 1e-300)) if deg_rows else 0.0,
             'sd_exact': bool(sd_exact),
-            'fs_boundary_frac': float(fs_boundary_frac),
             'det_afm_current': float(det_afm_sc),
-            'rp_q0': rp_q0,
-            'rp_afm': rp_afm,
+            'chi_QQ_q0': float(rp_q0['chi_QQ']),
+            'chi_QQ_afm': float(rp_afm['chi_QQ']),
         }
 
     def scf_gap_diagnostics(self, Delta_vec: np.ndarray, g_Delta_s: float, g_Delta_ad: float, g_Delta_bd: float, g_t: float,  E_k_cache: tuple, vertex_cache: dict) -> Dict:
@@ -4535,9 +4764,7 @@ class RMFT_Solver:
         ev, ec = E_k_cache
 
         Dband = _delta_branch_view(Delta_vec)
-        Delta_s = float(np.sqrt(np.sum(np.abs(Dband[:, :, _IR_S]) ** 2)))
         Delta_d = float(np.sqrt(np.sum(np.abs(Dband[:, :, _IR_D]) ** 2)))
-        lambda_lin_max = float(vertex_cache['lambda_lin_max'])
         vF_mag = np.linalg.norm(vF_arr, axis=1)
 
         # D4h labels are assigned from the complete pair-function sector and
@@ -4545,10 +4772,9 @@ class RMFT_Solver:
         d4h_labels = ('A1g', 'A2g', 'B1g', 'B2g', 'A1u', 'A2u', 'B1u', 'B2u', 'Eg', 'Eu')
         lambda_by_d4h = {label: 0.0 for label in d4h_labels}
         lam_all = np.asarray(vertex_cache['sector_lambda_branch'], dtype=float)
-        sd_all = np.asarray(vertex_cache.get('sector_sd_lambda_branch',
-                                              np.full((_N_GAP_BRANCHES, len(_PAIR_SECTORS), 2), np.nan)), dtype=float)
-        defect_all = np.asarray(vertex_cache.get('sector_sd_defect_branch',
-                                                  np.full((_N_GAP_BRANCHES, len(_PAIR_SECTORS)), np.inf)), dtype=float)
+        sd_all = np.asarray(vertex_cache.get('sector_sd_lambda_branch', np.full((_N_GAP_BRANCHES, len(_PAIR_SECTORS), 2), np.nan)), dtype=float)
+        defect_all = np.asarray(vertex_cache.get('sector_sd_defect_branch', np.full((_N_GAP_BRANCHES, len(_PAIR_SECTORS)), np.inf)), dtype=float)
+
         sd_valid = bool(vertex_cache.get('sd_exact', False))
         for branch in range(_N_GAP_BRANCHES):
             for si, key in enumerate(_PAIR_SECTORS):
@@ -4634,7 +4860,6 @@ class RMFT_Solver:
         result = dict(vertex_cache)
         result.update({
             'lambda_by_d4h': lambda_by_d4h,
-            'Delta_0': Delta_0,
             'gap_fs': gap_k,
             'xi_Gamma6': xi_Gamma6,
             'xi_Gamma7': xi_Gamma7,
@@ -4808,7 +5033,8 @@ class RMFT_Solver:
             vbdg._build_H_stack(self.k_points, M, Q, Delta_vec, Quad67, mu, g_t, g_J, out=vbdg._H_stack, Q_Eg2=Q_Eg2)
         )
         
-        E_mf_correction = 0.5 * float(np.dot(self.p._exchange_J_q(Q, g_J, np.pi, np.pi), M**2))
+        J_mf_q = self.p._exchange_J_q(Q, g_J, np.pi, np.pi)
+        E_mf_correction = 0.5 * float(np.asarray(M, dtype=float) @ J_mf_q @ np.asarray(M, dtype=float))
 
         E_TRW_dc = self._trw_dc_energy(Q, g_J, Quad67)
 
@@ -4840,8 +5066,8 @@ class RMFT_Solver:
         return Omega + mu_opt * n_opt
 
     def compute_dF_dM_and_hessian(self, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, V_JT_corr: float, Q_Eg2: float, vertex_cache: dict = None) -> Tuple[np.ndarray, np.ndarray]:
-        """3-component gradient (∂F/∂M_Γ6, ∂F/∂M_Γ7a, ∂F/∂M_Γ7b) and 3×3 Hessian of the canonical free energy  F(M, Q) = F_bulk(M, Q) + [ΔF_cluster(M, Q, Δ, Ξ) − ΔF_cluster(0, 0, 0, 0)] w.r.t. the channel-resolved staggered magnetizations M_c."""
-        eps = np.maximum(1e-4, np.abs(M) * 1e-3)
+        """_N_MOM-component gradient (∂F/∂M_Γ6, ∂F/∂M_Γ7a, ∂F/∂M_Γ7b, ∂F/∂M_Sint) and _N_MOM×_N_MOM Hessian of the canonical free energy  F(M, Q) = F_bulk(M, Q) + [ΔF_cluster(M, Q, Δ, Ξ) − ΔF_cluster(0, 0, 0, 0)] w.r.t. the staggered moments M_d (three intradoublet + the interdoublet S^{M_axis})."""
+        eps = np.maximum(1e-3, np.abs(M) * 1e-3)      # ≥1e-3: F noise ~1e-9 eV (μ re-fit) gives ~0.03 eV² Hessian noise at a 1e-4 step
         _dFc_ref = self._dFc_reference(target_doping, mu, g_t, g_J)
 
         def F_eval(Mc: np.ndarray) -> float:
@@ -4852,7 +5078,8 @@ class RMFT_Solver:
             return F_bulk + (dFc - _dFc_ref)
 
         _, grad, Hess = _fd_grad_hessian(F_eval, M, eps)
-        return grad, Hess
+        _P_gauge = _moment_gauge_projector(self.p._exchange_J_q(Q, g_J, np.pi, np.pi))
+        return _P_gauge @ np.asarray(grad, dtype=float), _stiffen_gauge(Hess, _P_gauge)
 
     def _build_H_cluster(self, M_vec, Q_val, Z_val, Quad67, mu_v, g_t, g_J, beta_cluster, trw_cluster, include_exchange, include_JT: bool = True):
         """
@@ -4860,14 +5087,9 @@ class RMFT_Solver:
         The bulk transverse Weiss term Quad67·J_B1g(Q)·B1g_offdiag, one-site, identical in EVERY scheme. It is an external
         field from the bulk, so it carries no double-counting constant of its own; the cluster only responds to it.
         """
-        _Tau_ch = {ax: [] for ax in _SPIN_AXES}
-        for _ax in _SPIN_AXES:
-            for _c, _idx in enumerate(_CHANNEL_ORB_IDX):
-                _Tc = np.zeros((_N_ORB, _N_ORB), dtype=complex)
-                _Tc[np.ix_(_idx, _idx)] = self.p.Tau_ops[_ax][np.ix_(_idx, _idx)]
-                _Tau_ch[_ax].append(_Tc)
-
-        J_A1g_diag, J_B1g_scalar = self.p.exchange_channels(Q_val, g_J)
+        _Spin_ops = self.p.spin_exchange_ops
+        J_A1g_diag = self.p.exchange_weiss_tensor(Q_val, g_J, self.p.M_axis)
+        _, J_B1g_scalar = self.p.exchange_channels(Q_val, g_J)
 
         H_JT = (float(include_JT) * beta_cluster * self.g_JT_bare * Q_val * self.p.B1g_op).astype(complex)
         H_trw_nn, H_trw_nnn = self._cluster_trw_matrices(J_B1g_scalar, Quad67, trw_cluster)
@@ -4880,7 +5102,7 @@ class RMFT_Solver:
             H += self._embed1(0.5 * (Hs + Hs.conj().T), site)
 
         if include_exchange:
-            _Jx_tensor, _Jy_tensor = self.p.exchange_tensors(Q_val, g_J)
+            _Jx_tensor, _Jy_tensor = self.p.exchange_tensors_rpa(Q_val, g_J)
 
             _B67_ops = []
             for _sl in (slice(2, 4), slice(4, 6)):
@@ -4891,15 +5113,14 @@ class RMFT_Solver:
                 _B67_ops.append(_B67)
 
             for i, j, eta in _BONDS:
-                # Full intradoublet Kramers-pseudospin Heisenberg tensor on the actual x or y bond: Σ_{αβ} 4g_J c_{αβ,c} τ_{α,c}(i)τ_{β,c}(j).
+                # Full 12-channel spin-transition exchange on the actual x or y bond.
                 _J_bond = _Jx_tensor if eta > 0 else _Jy_tensor
-                _J_ex = np.zeros_like(H)
-                for _c in range(_N_PAIR_SECTORS):
-                    for _a, _ax in enumerate(_SPIN_AXES):
-                        for _b, _bx in enumerate(_SPIN_AXES):
-                            _Jab = float(_J_bond[_c, _a, _b])
-                            if _Jab != 0.0:
-                                _J_ex += _Jab * self._embed2(_Tau_ch[_ax][_c], i, _Tau_ch[_bx][_c], j)
+                _H_pair = np.zeros(( _N_ORB**2, _N_ORB**2), dtype=complex)
+                for _a in range(_N_RPA_SPIN_CHANNELS):
+                    for _b in range(_N_RPA_SPIN_CHANNELS):
+                        if _J_bond[_a, _b] != 0.0:
+                            _H_pair += _J_bond[_a, _b] * np.kron(_Spin_ops[_a], _Spin_ops[_b])
+                _J_ex = self._embed_two_site_operator(_H_pair, i, j)
                 # Transverse B1g cross-doublet exchange
                 _J_B1g_ex = sum(float(J_B1g_scalar[_c]) * self._embed2(_B67_ops[_c], i, _B67_ops[_c], j) for _c in range(2))
                 H += _J_ex + eta * _J_B1g_ex
@@ -4994,9 +5215,9 @@ class RMFT_Solver:
 
         # _build_H_cluster` puts the selected-axis Weiss field Z·J̄_c·M_c·sign·S_axis,c on every channel; J̄_c is the x/y mean because the homogeneous AFM ansatz has one x and one y external bond per site.
         # The intra-plaquette term is separate and uses the full direction-resolved J_{αβ,c}^{x/y} tensor. The double-counting term therefore compensates only the Weiss field.
-        J_c = np.asarray(self.p.exchange_channels(Q_val, g_J)[0], dtype=float)[0::2]
-        # adding weiss double_counting
-        F_per_site = (E0 - self.kT * np.log(max(float(w.sum()), _MATH_EPS))) / _CLUSTER_SIZE +  0.5 * Z_val * np.dot(J_c, M * M)
+        J_weiss = self.p.exchange_weiss_tensor(Q_val, g_J, self.p.M_axis)
+        # Double counting is the same full quadratic form that generated the cluster Weiss field.
+        F_per_site = (E0 - self.kT * np.log(max(float(w.sum()), _MATH_EPS))) / _CLUSTER_SIZE + 0.5 * Z_val * float(M @ J_weiss @ M)
         return F_per_site, evals, evecs
 
     def _dF_cluster(self, M_vec: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu_v: float, g_t: float, g_J: float, need_evecs: bool = False):
@@ -5096,7 +5317,7 @@ class RMFT_Solver:
         _mu_state_at_normal = self._mu_cache(target_doping, M, np.zeros(_N_DELTA, dtype=complex), np.zeros(_N_QUAD67, dtype=complex), mu, g_t, g_J)
 
         def _site_channel_susceptibility_tensor(include_exchange: bool, Z_val: float, Q_ref: float = 0.0) -> np.ndarray:
-            M_vec_zero = np.array([0.0, 0.0, 0.0], dtype=float)
+            M_vec_zero = np.zeros(_N_MOM, dtype=float)
             mu_v = _mu_state_at_normal(Q_ref)[0]
             beta_nodes, _, trw_cluster = self._cluster_fs_quadrature(M_vec_zero, Q_ref, np.zeros(_N_QUAD67, dtype=complex), mu_v, g_t, g_J, n_beta=1)
             H = self._build_H_cluster(M_vec_zero, Q_ref, Z_val, np.zeros(_N_QUAD67, dtype=complex), mu_v, g_t, g_J, float(beta_nodes[0]), trw_cluster, include_exchange)
@@ -5209,9 +5430,59 @@ class RMFT_Solver:
 
     def _default_state(self, target_doping: float) -> Tuple[np.ndarray, float, np.ndarray, np.ndarray, float]:
         """This helper only supplies the canonical normal-state start."""
-        return (np.full(_N_PAIR_SECTORS, 0.01, dtype=float), 0.0, np.zeros(_N_DELTA, dtype=complex), np.zeros(_N_QUAD67, dtype=complex), -2.0 * self.p.t0 * np.tanh(target_doping / 0.1))
+        return (np.full(_N_MOM, 0.01, dtype=float), 0.0, np.zeros(_N_DELTA, dtype=complex), np.zeros(_N_QUAD67, dtype=complex), -2.0 * self.p.t0 * np.tanh(target_doping / 0.1))
 
-    def refine_M_state(self, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, force_delta_zero: bool = False, damping: float = 0.45, anderson_m: int = 5, verbose: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float, float, float]:
+    def _polish_M_newton(self, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, V_JT_corr: float = 0.0, Q_Eg2: float = 0.0, vertex_cache: dict = None, verbose: bool = False) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """Saddle-free Newton polish of the full canonical F_bulk + ΔF_cluster in all static moment coordinates."""
+        M = np.asarray(M, dtype=float).copy()
+        dFc_ref = self._dFc_reference(target_doping, mu, g_t, g_J)
+
+        def F(Mc: np.ndarray) -> float:
+            mu_i, n_i = self._find_mu_for_density(target_doping, Mc, Q, Delta_vec, Quad67, mu, g_t, g_J)
+            F_bulk = self._canonical_free_energy(target_doping, Mc, Q, Delta_vec, Quad67, mu_i, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache, mu_n=(mu_i, n_i))
+            return float(F_bulk + self._dF_cluster(Mc, Q, Delta_vec, Quad67, mu_i, g_t, g_J)[0] - dFc_ref)
+
+        F_cur = F(M)
+        grad, H = self.compute_dF_dM_and_hessian(target_doping, M, Q, Delta_vec, Quad67, mu, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache)
+        info = {'grad_before': float(np.max(np.abs(grad))), 'iterations': 0, 'F_before': F_cur, 'status': 'max-iter'}
+        for it in range(_POLISH_MAX_ITER):
+            w, V = np.linalg.eigh(0.5 * (H + H.T))
+            eig_min = float(w[0])
+            if float(np.max(np.abs(grad))) < _POLISH_GRAD_TOL:
+                info['status'] = 'stationary-minimum' if eig_min >= _HESS_NEG_TOL else 'stationary-saddle'
+                break
+            floor = max(1e-3 * float(np.max(np.abs(w))), 1e-6)
+            step = -V @ ((V.T @ grad) / np.maximum(np.abs(w), floor))
+            smax = float(np.max(np.abs(step)))
+            if smax > _POLISH_MAX_STEP:
+                step *= _POLISH_MAX_STEP / smax
+            accepted = False
+            scale = 1.0
+            for _ in range(10):
+                M_try = np.clip(M + scale * step, -1.0, 1.0)
+                actual_step = M_try - M
+                slope = float(grad @ actual_step)
+                F_try = F(M_try)
+                if slope < 0.0 and F_try <= F_cur + 1e-4 * slope:
+                    accepted = True
+                    break
+                scale *= 0.5
+            if not accepted:
+                info['status'] = 'line-search-failed'
+                break
+            M, F_cur = M_try, F_try
+            grad, H = self.compute_dF_dM_and_hessian(target_doping, M, Q, Delta_vec, Quad67, mu, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache)
+            info['iterations'] = it + 1
+        w = np.linalg.eigvalsh(0.5 * (H + H.T))
+        info.update({'grad_after': float(np.max(np.abs(grad))), 'F_after': F_cur, 'hessian_min': float(w[0]),
+                     'stationary': bool(np.max(np.abs(grad)) < _POLISH_GRAD_TOL),
+                     'local_minimum': bool(w[0] >= _HESS_NEG_TOL)})
+        if info['status'] == 'max-iter' and info['stationary']:
+            info['status'] = 'stationary-minimum' if info['local_minimum'] else 'stationary-saddle'
+        _scf_log('M-POLISH', f"F_phys: |∇F| {info['grad_before']:.2e} → {info['grad_after']:.2e}  F {info['F_before']:+.6f} → {F_cur:+.6f}  λmin(H)={info['hessian_min']:+.3e}  iterations={info['iterations']}  [{info['status']}]  M={np.array2string(M, precision=5)}", verbose)
+        return M, info
+
+    def refine_M_state(self, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, force_delta_zero: bool = False, damping: float = 0.45, anderson_m: int = 5, verbose: bool = False, V_JT_corr: float = 0.0, Q_Eg2: float = 0.0, vertex_cache: dict = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float, float, float]:
         """
         Converge the channel-resolved staggered magnetization M and the chemical potential mu self-consistently at fixed (Q, Delta_s, Delta_d).
         anderson_m : Anderson history depth.  5 is the standard choice.
@@ -5227,7 +5498,6 @@ class RMFT_Solver:
 
         x_hist: list = []
         f_hist: list = []
-        it = 0
         
         for it in range(_MAX_ITER_FOR_REFINE_M):
             M_in = M.copy()
@@ -5255,6 +5525,8 @@ class RMFT_Solver:
         
         M_out = M_out.copy()
         M_out[np.abs(M_out) < 1e-12] = 0.0
+        M_out, _ = self._polish_M_newton(target_doping, M_out, Q, Delta_vec, Quad67, mu, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache, verbose)
+        M_out[np.abs(M_out) < 1e-12] = 0.0
         mu, n_kspace = self._find_mu_for_density(target_doping, M_out, Q, Delta_vec, Quad67, mu, g_t, g_J)
         ev_p, ec_p = np.linalg.eigh(vbdg._build_H_stack(self.k_points, M_out, Q, Delta_vec, Quad67, mu, g_t, g_J, out=vbdg._H_stack))
 
@@ -5271,12 +5543,72 @@ class RMFT_Solver:
                     f"M_out={np.array2string(M_out, precision=6)}")
         return (M_out, Delta_vec, Quad67, n_kspace, mu, g_t, g_J, g_Delta_s, g_Delta_ad, g_Delta_bd)
 
+    def _gap_map_seed(self, M: np.ndarray, Q: float, Quad67: np.ndarray, mu: float, t_eff: float, g_t: float, g_J: float, g_Delta_s: float, g_Delta_ad: float, g_Delta_bd: float, vertex_cache: dict, lambda_lin_max: float, verbose: bool = False) -> Optional[Dict[str, Any]]:
+        """Leading mode (Arnoldi) and amplitude fixed point of the frozen-vertex gap map G.
+
+        1. Direction: dominant eigenpair of the real-linearised map dG(0) (probe amplitude _GAPMAP_EPS) via scipy eigs on a LinearOperator
+           over (Re Δ, Im Δ).  The map is not normal, so Arnoldi is used instead of power iteration.  λ_map = |eigenvalue| is logged next to λ_lin_max.
+        2. Amplitude: rho(a) = max|G(a v)| / a on a log grid up to _KICK_DELTA_MAX_FRAC·t_eff (rho is not monotone), then Brent on the first
+           crossing rho=1 from above.  No crossing with rho>1 everywhere: 'amplifying' (no fixed point on the physical scale; seed at the amplitude
+           of smallest rho and warn); rho<1 everywhere: 'stable' (Δ=0 is attracting, no seed from this analysis).
+        The vertex is frozen (Γ_τ, V_JT, V_cap, Q, Ξ fixed), so the root is approximate; the vertex is rebuilt afterwards by the caller.
+        """
+        from scipy.sparse.linalg import LinearOperator, eigs, ArpackNoConvergence
+        vbdg = self._get_vbdg()
+        N = _N_DELTA
+        frames = _normal_band_frames_from_bdg(vbdg._build_H_stack(self.k_points, M, Q, np.zeros(N, dtype=complex), Quad67, mu, g_t, g_J))
+        n_eval = [0]
+        def G(d):
+            n_eval[0] += 1
+            return vbdg.gap_map_raw(M, Q, d, Quad67, mu, g_t, g_J, g_Delta_s, g_Delta_ad, g_Delta_bd, vertex_cache, frames)
+        def matvec(x):
+            x = np.asarray(x, dtype=float).ravel()
+            y = G(_GAPMAP_EPS * (x[:N] + 1j * x[N:])) / _GAPMAP_EPS
+            return np.concatenate((y.real, y.imag))
+        op = LinearOperator((2 * N, 2 * N), matvec=matvec, dtype=float)
+        seed0 = np.asarray(vertex_cache['frac_seed_signed_branch'], dtype=complex).reshape(-1)
+        rng = np.random.default_rng(12345)
+        v0 = np.concatenate((seed0.real, seed0.imag)) + 1e-2 * max(float(np.max(np.abs(seed0))), 1e-12) * rng.standard_normal(2 * N)
+        try:
+            w, V = eigs(op, k=2, which='LM', ncv=min(_GAPMAP_NCV, 2 * N - 2), tol=1e-3, maxiter=_GAPMAP_MAXITER, v0=v0)
+        except ArpackNoConvergence as exc:
+            w, V = exc.eigenvalues, exc.eigenvectors
+        if len(w) == 0:
+            _scf_log('GAP-MAP', 'Arnoldi found no eigenpair; keeping the FS-kernel seed', verbose)
+            return None
+        k = int(np.argmax(np.abs(w)))
+        lam_map = float(abs(w[k]))
+        x = np.real(V[:, k])
+        d = x[:N] + 1j * x[N:]
+        i0 = int(np.argmax(np.abs(d)))
+        d = d * (np.conj(d[i0]) / abs(d[i0])) / abs(d[i0])          # max-norm 1, largest component real positive
+
+        a_hi = _KICK_DELTA_MAX_FRAC * t_eff
+        a_lo = max(1e-6 * t_eff, 1e-8)
+        grid = np.geomspace(a_lo, a_hi, _GAPMAP_GRID)
+        rho = np.array([float(np.max(np.abs(G(a * d)))) / a for a in grid])
+        status, amp = 'amplifying', float(grid[int(np.argmin(rho))])
+        if np.all(rho < 1.0):
+            status = 'stable'
+        else:
+            for j in range(len(grid) - 1):
+                if rho[j] > 1.0 >= rho[j + 1]:
+                    f = lambda la: float(np.max(np.abs(G(math.exp(la) * d)))) / math.exp(la) - 1.0
+                    amp = math.exp(brentq(f, math.log(grid[j]), math.log(grid[j + 1]), xtol=1e-4, rtol=1e-4, maxiter=40))
+                    status = 'root'
+                    break
+        if status == 'amplifying':
+            _scf_log('GAP-MAP', f"⚠ gap map still amplifying at {_KICK_DELTA_MAX_FRAC:.2f} t_eff (rho={rho[-1]:.3f}): no fixed point on the physical scale; seeding at the smallest-rho amplitude {amp:.3e} eV", verbose)
+        _scf_log('GAP-MAP', f"λ_map={lam_map:.4f} (λ_lin_max(FS+g)={lambda_lin_max:.4f}{'  ⚠ λ_map ≫ λ_lin_max' if lam_map > 2.0 * max(lambda_lin_max, 1e-12) else ''})  "
+                            f"status={status}  amplitude a*={amp:.4e} eV = {amp / max(t_eff, 1e-12):.3f} t_eff  rho(grid)=[{rho[0]:.2f} … {rho.max():.2f} … {rho[-1]:.2f}]  map evaluations={n_eval[0]}", verbose)
+        return {'lam_map': lam_map, 'v': d, 'amp': float(amp), 'status': status, 'rho_grid': rho, 'a_grid': grid, 'n_eval': n_eval[0]}
+
     def _scf_kick(self, target_doping: float, seed_complex_phase: Dict[str, float], initial_M: Optional[np.ndarray] = None, initial_Q: float = 0.0, initial_Delta: Optional[np.ndarray] = None, initial_Quad67: Optional[np.ndarray] = None, initial_mu: Optional[float] = None, Q_Eg2: float = 0.0, force_delta_zero: bool = False, verbose: bool = False) -> Dict:
 
         vbdg = self._get_vbdg()
         # The start state: the explicit initial values, or the canonical normal state.
         _dM, _dQ, _dD, _dQuad, _dmu = self._default_state(target_doping)
-        initial_M = _dM if initial_M is None else initial_M
+        initial_M = _dM if initial_M is None else _as_moment_vector(initial_M)
         initial_Delta = _dD if initial_Delta is None else initial_Delta
         initial_Quad67 = _dQuad if initial_Quad67 is None else initial_Quad67
         initial_mu = _dmu if initial_mu is None else initial_mu
@@ -5286,28 +5618,48 @@ class RMFT_Solver:
         t_eff = g_t * self.p.hopping_scale(initial_Q)
         
         Gamma_tau, F_cluster, V_JT_corr, V_cap, _ = self._make_vertex_params(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J)
+        M_polish_info = {'status': 'skipped-nonzero-gap'}
+        if float(np.sum(np.abs(Delta_vec_kick))) <= _QQ_DELTA_THRESH:
+            M_before = M_kick.copy()
+            M_kick, M_polish_info = self._polish_M_newton(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, V_JT_corr, Q_Eg2, None, verbose)
+            if float(np.max(np.abs(M_kick - M_before))) > 1e-10:
+                mu, n_kspace = self._find_mu_for_density(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J)
+                ev_m, ec_m = np.linalg.eigh(vbdg._build_H_stack(self.k_points, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, out=vbdg._H_stack))
+                Quad67_kick = _compute_B1g_quadrupole(self.k_weights, self.Phi_irrep_k, ev_m, ec_m, self.kT, self.B1g_op)
+                mu, n_kspace = self._find_mu_for_density(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J)
+                ev_m, ec_m = np.linalg.eigh(vbdg._build_H_stack(self.k_points, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, out=vbdg._H_stack))
+                Gamma_tau, F_cluster, V_JT_corr, V_cap, _ = self._make_vertex_params(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, Q_Eg2, (ev_m, ec_m))
 
         # --- Linearised BdG+RPA eigenproblem ---
         vertex_cache = self.compute_pairing_kernel_and_build_cache(target_doping, M_kick, initial_Q, Quad67_kick, mu, g_t, g_J, Gamma_tau, V_JT_corr, V_cap)
 
         lambda_lin_max = float(vertex_cache['lambda_lin_max'])
         lambda_excess = max(0.0, lambda_lin_max - 1.0) / max(lambda_lin_max, 1e-12)
+        _gm = None
 
         if not force_delta_zero:
             # --- Early Hessian in the seed neighborhood ---
             _frac_branch = np.asarray(vertex_cache['frac_seed_signed_branch'], dtype=complex).reshape(
                 _N_GAP_BRANCHES, _N_PAIR_COMPONENTS, _N_IRREP)
             frac = _delta_pack(_frac_branch)
+            _amp_override = None
+            try:
+                _gm = self._gap_map_seed(M_kick, initial_Q, Quad67_kick, mu, t_eff, g_t, g_J, g_Delta_s, g_Delta_ad, g_Delta_bd, vertex_cache, lambda_lin_max, verbose)
+            except Exception as _exc:
+                _scf_log('GAP-MAP', f'gap-map analysis failed ({_exc!r}); keeping the FS-kernel seed', verbose)
+                _gm = None
+            if _gm is not None and _gm['status'] in ('root', 'amplifying'):
+                frac, _amp_override = _gm['v'], _gm['amp']
             hk_early = self.compute_hessian(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache)
             lambda_min = hk_early['lambda_min']
 
             ev_n, ec_n = np.linalg.eigh(vbdg._build_H_stack(self.k_points, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, out=vbdg._H_stack))
             # --- Delta seeding ---
             if lambda_min < 0.0:
-                # physical_dir basis: [M_Γ6(0), M_Γ7a(1), M_Γ7b(2), Q(3), Δ(4)]
+                # physical_dir basis: [M_Γ6, M_Γ7a, M_Γ7b, M_Sint, Q, Δ] = _MOM_NAMES + (Q, Δ)
                 step = self._project_kick_from_hessian(hk_early, (_EARLY_KICK_BASE + lambda_excess) * min(1.0, abs(lambda_min)), sign_ref=initial_Q)
-                M_kick = np.clip(M_kick + step[0:3], -_KICK_M_CLIP_ABS, _KICK_M_CLIP_ABS)
-                new_Delta_total = complex(np.clip(t_eff * 0.5 / np.sinh(1.0 / max(lambda_lin_max, 0.1)), _DELTA_ABS_FLOOR, _KICK_DELTA_MAX_FRAC * t_eff))
+                M_kick = np.clip(M_kick + step[:_N_MOM], -_KICK_M_CLIP_ABS, _KICK_M_CLIP_ABS)
+                new_Delta_total = complex(_amp_override) if _amp_override is not None else complex(np.clip(t_eff * 0.5 / np.sinh(1.0 / max(lambda_lin_max, 0.1)), _DELTA_ABS_FLOOR, _KICK_DELTA_MAX_FRAC * t_eff))
                 
                 _abs_D = np.abs(Delta_vec_kick)
                 _phase = np.divide(Delta_vec_kick, _abs_D, out=np.ones(_N_DELTA, dtype=complex), where=_abs_D > _MATH_EPS)
@@ -5316,7 +5668,7 @@ class RMFT_Solver:
                 _rpa_afm_seed = self._rpa_closure(M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, np.array([np.pi, np.pi]), Gamma_tau, V_JT_corr, (ev_n, ec_n), apply_diamagnetic_QQ=True)
                 reduction = _KICK_REDUCTION_AMP * np.maximum(0.0, (np.abs(M_kick) - _KICK_M_EXCESS_CTR)) * max(0.0, (_rpa_afm_seed['stoner'] - _KICK_JCHI_EXCESS_CTR)) * lambda_excess
                 M_kick = M_kick * (1.0 - reduction)
-                Delta_vec_kick = complex(np.clip(t_eff * 0.5 / np.sinh(1.0 / max(lambda_lin_max, 0.1)), _DELTA_ABS_FLOOR, _KICK_DELTA_MAX_FRAC * t_eff)) * frac
+                Delta_vec_kick = (complex(_amp_override) if _amp_override is not None else complex(np.clip(t_eff * 0.5 / np.sinh(1.0 / max(lambda_lin_max, 0.1)), _DELTA_ABS_FLOOR, _KICK_DELTA_MAX_FRAC * t_eff))) * frac
             
             eg_pair = np.asarray(self.p.pair7b_basis[1], dtype=complex)
             eg_coeff = np.einsum('aij,ij->a', _PAIR_KRAMERS_MATRICES.conj(), eg_pair, optimize=True) / 2.0
@@ -5340,7 +5692,14 @@ class RMFT_Solver:
             g_Delta_s, g_Delta_ad, g_Delta_bd = self.estimate_gutzwiller_factors_occupation_based(target_doping, M_kick, initial_Q, Quad67_kick, mu, g_t, g_J)
             ev_n, ec_n = np.linalg.eigh(vbdg._build_H_stack(self.k_points, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, out=vbdg._H_stack))
             Gamma_tau, _, V_JT_corr, V_cap, _ = self._make_vertex_params(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J, Q_Eg2, (ev_n, ec_n), vertex_cache, verbose)
+            _D_before = np.asarray(Delta_vec_kick, dtype=complex).copy()
             Delta_vec_kick, vertex_cache = vbdg.compute_gap_eq_vectorized(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, t_eff, g_t, g_J, g_Delta_s, g_Delta_ad, g_Delta_bd, Gamma_tau, V_JT_corr, V_cap, 0.0, None, ev_n, ec_n, vertex_cache, verbose=verbose)
+            # The final undamped map can increase the distance to the fixed point when the local gain rho = max|G(Δ)|/max|Δ| exceeds 1.
+            _rho_loc = float(np.max(np.abs(Delta_vec_kick))) / max(float(np.max(np.abs(_D_before))), 1e-300)
+            _alpha = min(1.0, 2.0 / (1.0 + _rho_loc))
+            if _alpha < 1.0:
+                Delta_vec_kick = _D_before + _alpha * (np.asarray(Delta_vec_kick, dtype=complex) - _D_before)
+            _scf_log('GAP-MAP', f"final kick step: local gain rho={_rho_loc:.3f} → damping α={_alpha:.3f}", verbose)
 
             Quad67_kick = _compute_B1g_quadrupole(self.k_weights, self.Phi_irrep_k, ev_n, ec_n, self.kT, self.B1g_op)
             mu, _ = self._find_mu_for_density(target_doping, M_kick, initial_Q, Delta_vec_kick, Quad67_kick, mu, g_t, g_J)
@@ -5356,6 +5715,9 @@ class RMFT_Solver:
             'V_cap':          V_cap,
             'Gamma_tau':        Gamma_tau,
             'vertex_cache':   vertex_cache,
+            'lambda_map':     (None if _gm is None else _gm['lam_map']),
+            'gap_map':        (None if _gm is None else {k: _gm[k] for k in ('status', 'amp', 'lam_map', 'n_eval')}),
+            'M_polish':       M_polish_info,
         }
 
     def _vertex_matrix_at_Q(self, target_doping: float, M: np.ndarray, Qv: float, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, Gamma_tau: float, V_JT_corr: float, V_cap: float) -> Tuple[float, np.array, np.array]:
@@ -5470,6 +5832,7 @@ class RMFT_Solver:
         _Quad67 = kick['Quad67']
         mu = kick['mu']
         _lambda_lin_max = kick['lambda_lin_max']
+        _M_polish_info = kick.get('M_polish', {'status': 'not-run'})
         _alpha = max(_KICK_MIXING_FLOOR, _MIXING / (1 + _KICK_MIXING_SCALE * np.log1p(_lambda_lin_max)))  # adaptive mixing
         _Gamma_tau = kick['Gamma_tau']
         _V_cap = kick['V_cap']
@@ -5489,9 +5852,9 @@ class RMFT_Solver:
         _stagnation_count   = 0                    # consecutive near-stagnation iterations
         _alpha_freeze_count = 0
         _det_afm_sc = _DET_AFM_FLOOR
-        _stoner_raw_sc = 0.0                     # raw (unguarded) Stoner factor of the (π,π) RPA closure
-        _stoner_full_sc = 0.0                    # max eig(χ0 U) of the full spin+JT block (after the guard)
-        _afm_unstable_sc = False                 # det<0 OR Stoner factor ≥ 1 (the determinant alone misses a degenerate pair crossing 1)
+        _det_afm_control = _DET_AFM_FLOOR
+        _stoner_sc = 0.0                         # largest eigenvalue of the spin / coupled spin–JT RPA kernel at (π,π)
+        _afm_unstable_sc = False                 # updated from the full F_phys longitudinal Hessian and the Δ-dressed transverse RPA mass
         _M_bdg_defect = float('nan')             # max|M_bdg − M| leftover at the fixed point (reported, not mixed in)
         _delta_run_hist: list = []
         _q_run_hist: list = []                     # signed Q iterates, for the Q-oscillation detector
@@ -5536,12 +5899,9 @@ class RMFT_Solver:
             _rpa_pipi = self._rpa_closure(M, Q, _Delta_vec, _Quad67, mu, g_t, g_J, np.array([np.pi, np.pi]), _Gamma_tau, _V_JT_corr, (_bdg_ev_sc, _bdg_ec_sc), apply_diamagnetic_QQ=True)
             _chi_SS_sc_pipi, _chi_SQ_sc_pipi = _rpa_pipi['chi_SS'], _rpa_pipi['chi_SQ']
             _det_afm_sc = _rpa_pipi['det']
-            # Keep the raw (unguarded) Stoner factor of the (π,π) RPA closure
-            _stoner_raw_sc = _rpa_pipi.get('stoner_raw', _rpa_pipi['stoner'])
-            _stoner_full_sc = float(_rpa_pipi.get('stoner_full', _rpa_pipi['stoner']))
-            _afm_unstable_sc = bool(_det_afm_sc < 0.0
-                                    or _stoner_raw_sc >= 1.0 + _PAST_QCP_STONER_TOL
-                                    or _stoner_full_sc >= 1.0 + _PAST_QCP_STONER_TOL)      # det does not flip sign when two eigenvalues pass 1 together (x,y,z components, degenerate)
+            _stoner_sc = float(_rpa_pipi['stoner'])
+            _rpa_longitudinal_pole = bool((not _rpa_pipi.get('valid', True)) or _det_afm_sc < 0.0 or _stoner_sc >= _RPA_STONER_LIMIT)
+            _afm_unstable_sc = False  # set below from the total M Hessian and transverse RPA mass
             _rpa_q0_sc = self._rpa_closure(M, Q, _Delta_vec, _Quad67, mu, g_t, g_J, np.zeros(2), _Gamma_tau, _V_JT_corr, (_bdg_ev_sc, _bdg_ec_sc), apply_diamagnetic_QQ=True)
             _chi_SQ_sc_q0, _chi_QQ_sc_q0 = _rpa_q0_sc['chi_SQ'], _rpa_q0_sc['chi_QQ']
             
@@ -5556,7 +5916,7 @@ class RMFT_Solver:
 
             # Gap equation: V(q) always from Δ=0 χ₀; BdG amplitudes (u,v) from SC state.
             _vc_before = _vertex_cache
-            Delta_out, _vertex_cache = _vbdg.compute_gap_eq_vectorized(target_doping, M, Q, _Delta_vec, _Quad67, mu, _t_eff, g_t, g_J, g_Delta_s, g_Delta_ad, g_Delta_bd, _Gamma_tau, _V_JT_corr, _V_cap, _det_afm_sc, _solve_state, _bdg_ev_sc, _bdg_ec_sc, _vertex_cache, verbose and iteration == 10)
+            Delta_out, _vertex_cache = _vbdg.compute_gap_eq_vectorized(target_doping, M, Q, _Delta_vec, _Quad67, mu, _t_eff, g_t, g_J, g_Delta_s, g_Delta_ad, g_Delta_bd, _Gamma_tau, _V_JT_corr, _V_cap, _det_afm_control, _solve_state, _bdg_ev_sc, _bdg_ec_sc, _vertex_cache, verbose and iteration == 10)
             _vc_rebuilt = _vertex_cache is not _vc_before
             Delta_vec_newton = Delta_out.copy()  # fixed-point direction
             Delta_vec_mixed = self._blend_update_candidates(_Delta_vec, Delta_vec_newton, Delta_out, alpha=_alpha, beta=0.0) if not force_delta_zero else np.zeros(_N_DELTA, dtype=complex)
@@ -5629,7 +5989,12 @@ class RMFT_Solver:
             grad_M, Hess_M = self.compute_dF_dM_and_hessian(target_doping, M, Q, _Delta_vec, _Quad67, mu, g_t, g_J, _V_JT_corr, Q_Eg2, _vertex_cache)
             
             # adaptive LM floor from the softest Hessian eigenvalue
-            _lam_min_M = float(np.linalg.eigvalsh(Hess_M)[0])
+            _eig_M = np.linalg.eigvalsh(0.5 * (Hess_M + Hess_M.T))
+            _lam_min_M = float(_eig_M[0])
+            _transverse_mass_pipi = float(_rpa_pipi.get('transverse_mass', float('nan')))
+            _transverse_unstable_pipi = bool(np.isfinite(_transverse_mass_pipi) and _transverse_mass_pipi < _HESS_NEG_TOL)
+            _afm_unstable_sc = bool(_lam_min_M < _HESS_NEG_TOL or _transverse_unstable_pipi)
+            _det_afm_control = -max(abs(_det_afm_sc), 1e-4) if _afm_unstable_sc else max(abs(_det_afm_sc), 1e-4)
             _near_crit_mu_M = _MU_LM / (1.0 + float(np.sum(np.abs(Delta_vec_mixed))) / (2 * self.p.t0))
             _mu_LM_eff = _lm_damping(_lam_min_M, _MU_LM, _t_eff, near_critical_mu=_near_crit_mu_M)
             
@@ -5751,8 +6116,8 @@ class RMFT_Solver:
             
             if _afm_unstable_sc:
                 _ansatz_unstable_ever = True   # physical instability: collinear AFM+SC ansatz broke down
-                # Past QCP: exponential α penalty ∝ depth/det_warn (depth = −det, or the excess of the Stoner factor over 1); Λ_inst boosted to keep Anderson conservative.
-                _inst_depth = max(-_det_afm_sc, _stoner_raw_sc - 1.0, _stoner_full_sc - 1.0, 0.0)
+                # Near/past the RPA stability boundary: exponential α penalty ∝ det/Stoner excess; Λ_inst boosted to keep Anderson conservative.
+                _inst_depth = max(-_det_afm_sc, _stoner_sc - _RPA_STONER_LIMIT, max(0.0, -_lam_min_M) / max(float(np.max(np.abs(_eig_M))), 1e-6), 0.0)
                 _det_penalty = float(np.clip(_inst_depth / max(_RPA_DET_WARN, 1e-6), 0.0, 5.0))
                 _alpha = float(np.clip(_alpha * math.exp(-_RPA_QCP_PENALTY * _det_penalty), _MIXING / 16.0, _alpha))
                 _lambda_lin_max = float(np.clip(_lambda_lin_max + 1.5 * _det_penalty, 0.0, 10.0))
@@ -5760,7 +6125,7 @@ class RMFT_Solver:
                 if _alpha <= _MIXING / 16.0 * 1.1:
                     _alpha_freeze_count += 1
             # Near QCP: belt-and-suspenders α cap
-            elif (_det_afm_sc < _RPA_DET_WARN) or (_vertex_cache is not None and float(np.max(
+            elif (abs(_det_afm_sc) < _RPA_DET_WARN or _stoner_sc >= _RPA_STONER_WARN) or (_vertex_cache is not None and float(np.max(
                     np.abs(np.diagonal(_vertex_cache['V_irrep_branch'], axis1=1, axis2=2)[:,
                             [i for i, h in enumerate(_PAIR_BRANCH_HARMONIC)
                              if _PSI_D4H[_IRREP_NAMES[h]] == 'B1g']]))) > _V_CUT):
@@ -5772,7 +6137,7 @@ class RMFT_Solver:
 
             # Store current det_afm so next iteration's sign-flip check can compare the cached value with the live value.
             if _vertex_cache is not None:
-                _vertex_cache['det_afm_current'] = _det_afm_sc
+                _vertex_cache['det_afm_current'] = _det_afm_control
 
             if verbose:
                 _scf_log("SCF-PROG",
@@ -5817,7 +6182,7 @@ class RMFT_Solver:
 
                 if _vertex_cache is not None:
                     _scf_log("SCF-RPA",
-                        f"  Stoner: FM={_rpa_q0_sc['stoner']:+.3f}  SDW={_rpa_pipi['stoner']:+.3f} (raw {_stoner_raw_sc:+.3f})  V_JT_corr*χQQ(q): (0,0)={_V_JT_corr*_vertex_cache['rp_q0']['chi_QQ']:.4f}  (π,π)={_V_JT_corr*_vertex_cache['rp_afm']['chi_QQ']:.4f}"
+                        f"  Stoner: FM={_rpa_q0_sc['stoner']:+.3f}  SDW={_stoner_sc:+.3f}  V_JT_corr*χQQ(q): (0,0)={_V_JT_corr*_vertex_cache['chi_QQ_q0']:.4f}  (π,π)={_V_JT_corr*_vertex_cache['chi_QQ_afm']:.4f}"
                         f"  χSQ_sc(q=π,π)={_chi_SQ_sc_pipi:.4f}  χSQ_sc(q=0)={_chi_SQ_sc_q0:.4f}"
                         f"  V_diag: {_fmt_amplitude_line(np.real(_vertex_cache['V_irrep_branch'][int(_vertex_cache['leading_branch'])].diagonal()), _PAIR_BASIS_NAMES[0:_N_BRANCH_IRREP], top_n=4, signed=True)}  lead={_vertex_cache.get('leading_sector')}")
 
@@ -5865,7 +6230,7 @@ class RMFT_Solver:
                     _kick_mag  = _KICK_BASE_FRACTION * _kick_damp * _curvature
                     step = self._project_kick_from_hessian(_hk, _kick_mag)
 
-                    # Gentle pull toward the Γ6-only Stoner estimate: detect overshoot via M[0], then shrink all 3 channels uniformly to preserve their relative weights.
+                    # Gentle pull toward the Γ6-only Stoner estimate: detect overshoot via M[0], then shrink all moments uniformly to preserve their relative weights.
                     _M_phys_est = self.refine_M_state(target_doping, *self._default_state(target_doping), verbose=False)[0][0]
                     _m_was_pulled = False
                     if _hk['mode'] in ('pure-SC', 'SC-triggered-JT') and abs(M[0]) > 2.0 * abs(_M_phys_est):
@@ -5874,15 +6239,15 @@ class RMFT_Solver:
                         _M_kick_component = M * _shrink
                         _m_was_pulled = True
                     else:
-                        _M_kick_component = np.clip(M + step[0:3], -1.0, 1.0)
+                        _M_kick_component = np.clip(M + step[:_N_MOM], -1.0, 1.0)
                     
                     # Apply the kick only if the Δ component of the soft mode is significant
                     if _hk['frac_D'] > _KICK_MIN_DELTA_FRAC:
                         # Δ: signed kick along eigenvector component, preserving the full per-channel ratio (Delta_frac, now _N_DELTA components).
-                        _D_kick_signed = max(0.0, Delta_total + step[4])
+                        _D_kick_signed = max(0.0, Delta_total + step[_I_D])
                         _phase_old = np.divide(_Delta_vec, np.abs(_Delta_vec), out=np.ones(_N_DELTA, dtype=complex), where=np.abs(_Delta_vec) > _MATH_EPS)                        
                         M = _M_kick_component
-                        Q = float(np.clip(Q + step[3], -_Q_CAP, _Q_CAP))
+                        Q = float(np.clip(Q + step[_I_Q], -_Q_CAP, _Q_CAP))
                         _Delta_vec = np.clip(_D_kick_signed * _hk['Delta_frac'], 0.0, 0.3) * _phase_old
                         scf_x_hist.clear()
                         scf_f_hist.clear()
@@ -5911,8 +6276,8 @@ class RMFT_Solver:
                 converged = True
                 break
 
-        if verbose and _stoner_raw_sc > _RPA_STONER_MAX:
-            _scf_log("SCF-RES", f"⚠ Stoner guard active at (π,π): raw {_stoner_raw_sc:.3f} → {_RPA_STONER_MAX}; the PAST-QCP test uses the RAW factor (raw ≥ 1 + tol ⇒ unstable), not the clipped det(1−χ₀U).")
+        if verbose and _stoner_sc >= _RPA_STONER_WARN:
+            _scf_log("SCF-RES", f"⚠ Near the RPA Stoner limit at (π,π): Moriya-damped factor={_stoner_sc:.5f}.")
 
         if not converged and verbose:
             _scf_log("SCF-RES",
@@ -6033,13 +6398,29 @@ class RMFT_Solver:
                 f"δ={target_doping:.4f}  Q_Eg2(fixed)={Q_Eg2:+.4f}  <Eg2>={_eg2_exp_final:+.3e}  "
                 f"χ_Eg2,Eg2={_chi_Eg2Eg2_final:+.4f}  G44={_G44_final:+.4f} [{'stable' if _G44_final > 0 else 'SOFT Eg2 PHONON'}]")
         
-        # ── Post-SCF QCP check ────────────────────────────────────────────────
-        _past_qcp = bool(_det_afm_sc < 0.0
-                         or _stoner_raw_sc >= 1.0 + _PAST_QCP_STONER_TOL
-                         or _stoner_full_sc >= 1.0 + _PAST_QCP_STONER_TOL)
-        _converged_reported = bool(converged) and not _past_qcp
+        _final_grad_M, _final_Hess_M = self.compute_dF_dM_and_hessian(target_doping, M, Q, _Delta_vec, _Quad67, mu, g_t, g_J, _V_JT_corr, Q_Eg2, _vertex_cache)
+        _final_M_eigs = np.linalg.eigvalsh(0.5 * (_final_Hess_M + _final_Hess_M.T))
+        _M_grad_max = float(np.max(np.abs(_final_grad_M)))
+        _M_hessian_min = float(_final_M_eigs[0])
+        _M_stationary = bool(_M_grad_max < max(5.0 * self.p.tol, _POLISH_GRAD_TOL))
+        _M_longitudinal_stable = bool(_M_hessian_min >= _HESS_NEG_TOL)
+
+        _transverse_stability = None
+        if converged:
+            _bdg_ev_final, _bdg_ec_final = np.linalg.eigh(_vbdg._build_H_stack(self.k_points, M, Q, _Delta_vec, _Quad67, mu, g_t, g_J, out=_vbdg._H_stack))
+            _dHdQ_final = self._calc_dHdQ(M, Q, _Quad67, mu, g_t, g_J)
+            _transverse_stability = self._transverse_stability_grid(M, Q, _Delta_vec, _Quad67, mu, g_t, g_J, _Gamma_tau, _V_JT_corr, (_bdg_ev_final, _bdg_ec_final), _dHdQ_final)
+            if verbose:
+                _scf_log("SCF-TRANSVERSE", f"min transverse RPA mass={_transverse_stability['mass_min']:+.4e} at q={np.array2string(_transverse_stability['q_min'], precision=3)}; max χ_perp={_transverse_stability['chi_perp_max']:.4e} at q={np.array2string(_transverse_stability['q_chi_max'], precision=3)} ({_transverse_stability['n_q']} q points)")
+
+        _transverse_unstable = bool(_transverse_stability is not None and not _transverse_stability['stable'])
+        _past_qcp = bool((not _M_longitudinal_stable) or _transverse_unstable)
+        _converged_reported = bool(converged) and _M_stationary and not _past_qcp
+        if verbose and not _M_stationary:
+            _scf_log("SCF-RES", f"M is not stationary in F_phys: max|∇_M F|={_M_grad_max:.3e}; converged=False")
         if _past_qcp:
-            _scf_log("SCF-RES", f"⚠ PAST-QCP: det(1−χ₀U)(π,π) = {_det_afm_sc:+.5f}, max eig(Uχ₀): spin {_stoner_raw_sc:.4f} / spin+JT {_stoner_full_sc:.4f} (instability at ≥ 1; the determinant alone misses a degenerate pair crossing 1) — the collinear AFM(+SC) ansatz is RPA-unstable, converged → {_converged_reported}")
+            _t_note = '' if _transverse_stability is None else f", transverse mass={_transverse_stability['mass_min']:+.3e}"
+            _scf_log("SCF-RES", f"⚠ AFM-UNSTABLE: λmin(H_M)={_M_hessian_min:+.3e}{_t_note}; total F_phys / transverse stability rejects the collinear state (raw RPA Stoner={_stoner_sc:.4f}, det={_det_afm_sc:+.4g})")
 
         _kappa_ok = abs(Q) < self.p.kappa_Q_max
         if not _kappa_ok:
@@ -6048,11 +6429,18 @@ class RMFT_Solver:
         result = dict(_vertex_cache)
         result.update({
             'kappa_reliable': _kappa_ok,
-            'past_qcp': _past_qcp,                        # True: det(RPA)(π,π) < 0 OR max eig(Uχ0) ≥ 1 on the returned state (post-SCF check); downstream users must exclude this point from free-energy comparisons
-            'stoner_raw_final': float(_stoner_raw_sc),    # max Re eig(J_q χ0_spin) BEFORE the Stoner guard (≥ 1 ⇒ RPA-unstable)
-            'stoner_full_final': float(_stoner_full_sc),  # max Re eig(χ0 U) of the full spin+JT block (after the guard)
+            'past_qcp': _past_qcp,
+            'stoner_final': float(_stoner_sc),
+            'rpa_longitudinal_pole': bool((not _rpa_pipi.get('valid', True)) or _det_afm_sc < 0.0 or _stoner_sc >= _RPA_STONER_LIMIT),
+            'M_gradient_max': _M_grad_max,
+            'M_hessian_min': _M_hessian_min,
+            'M_hessian_eigenvalues': _final_M_eigs,
+            'M_stationary': _M_stationary,
+            'M_longitudinal_stable': _M_longitudinal_stable,
+            'M_polish': _M_polish_info,
             'M_bdg_defect': float(_M_bdg_defect),         # max|M_bdg − M| leftover at the fixed point (the BdG closure is not mixed in any more)
             'det_afm_final': _det_afm_sc,
+            'transverse_stability': _transverse_stability,
             'scf_iteration_converged': bool(converged),   # raw tolerance-level convergence, before the QCP policy is applied to 'converged'
             'M': M,
             'Q': Q,
@@ -6069,12 +6457,12 @@ class RMFT_Solver:
             'F_bdg': _F_can + (_dFc_sc - _dFc_ref),
             'J_eff': _J_eff,
             'target_doping': target_doping,
-            'afm_unstable': bool(_det_afm_sc <= 0.0 or _stoner_raw_sc >= 1.0 + _PAST_QCP_STONER_TOL or _stoner_full_sc >= 1.0 + _PAST_QCP_STONER_TOL),
+            'afm_unstable': bool(not _M_longitudinal_stable or _transverse_unstable),
             'history': history,
             'converged': _converged_reported,
             'mott_suspect': _mott_suspect,
             'scf_dynamics_regime': _scf_dynamics_regime,   # 'converging'|'limit_cycle'|'first_order_jump'|'hysteretic'
-            'ansatz_unstable': _ansatz_unstable_ever,      # True if det(RPA)<0 at any SCF iteration
+            'ansatz_unstable': _ansatz_unstable_ever,      # True if the total M Hessian or transverse RPA mass was unstable during SCF
             'dlam_dQ_fs': _dlam_dQ_fs,
             'incommensurate_dq': _ic_dq_max,
             'incommensurate_chi_ratio': _ic_chi_max / max(_ic_chi_0, 1e-12) if _ic_chi_0 else float('nan'),
@@ -6117,7 +6505,8 @@ class RMFT_Solver:
 
             # AFM Weiss-field force
             eps, _ = _q_fd_step(Qv)
-            ex = 0.5 * float(np.dot(M ** 2, (self.p._exchange_J_q(Qv + eps, g_J, np.pi, np.pi) - self.p._exchange_J_q(Qv - eps, g_J, np.pi, np.pi)) / (2.0 * eps)))
+            dJ_q_dQ = (self.p._exchange_J_q(Qv + eps, g_J, np.pi, np.pi) - self.p._exchange_J_q(Qv - eps, g_J, np.pi, np.pi)) / (2.0 * eps)
+            ex = 0.5 * float(np.asarray(M, dtype=float) @ dJ_q_dQ @ np.asarray(M, dtype=float))
             # Condensation-energy force (V_irrep frozen → only μ(Q) and g_i(Q) vary)
             dE_cond_dQ = (E_cond_at(Qv + eps) - E_cond_at(Qv - eps)) / (2.0 * eps)
             # TRW double-counting force
@@ -6352,7 +6741,7 @@ class RMFT_Solver:
         cache = self.__dict__.setdefault('_dFc_ref_cache', {})
 
         if key not in cache:
-            zM = np.zeros(_N_PAIR_SECTORS, dtype=float)
+            zM = np.zeros(_N_MOM, dtype=float)
             zD = np.zeros(_N_DELTA, dtype=complex)
             zX = np.zeros(_N_QUAD67, dtype=complex)
             mu_ref, _ = self._find_mu_for_density(target_doping, zM, 0.0, zD, zX, mu_guess, g_t, g_J)
@@ -6362,65 +6751,67 @@ class RMFT_Solver:
 
     def compute_hessian(self, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, V_JT_corr: float, Q_Eg2: float, vertex_cache: dict = None, probe_all_delta: bool = False, full_amp_max_channels: int = _HESS_FULL_MAX_CH) -> Dict:
         """
-        (3+2)×(3+2) finite-difference Hessian in (M_c, Q, |Δ|) of the beyond-MF free energy F_phys = F_bulk + ΔF_cluster(M,Q,Δ) − ΔF_cluster(0,0,0) at fixed Q_Eg2;
+        (_N_MOM+2)×(_N_MOM+2) finite-difference Hessian in (M_d, Q, |Δ|) of the beyond-MF free energy F_phys = F_bulk + ΔF_cluster(M,Q,Δ) − ΔF_cluster(0,0,0) at fixed Q_Eg2;
         the reference is the fully normal state (M = Q = Δ = 0, Quad67 = 0), shared with _dFc_reference. |Δ| is the total amplitude over all _N_DELTA channels;
         the probed direction rescales all of them together and keeps their converged relative phases (collapsing them onto a real, phase-stripped split would
         evaluate F off the stationary point whenever the state carries a nontrivial relative phase).
         """
-        vbdg = self._get_vbdg()
-
         Delta = float(np.sum(np.abs(Delta_vec)))
         _abs = np.abs(Delta_vec)
         Delta_frac = (_abs / Delta) if Delta > _QQ_DELTA_THRESH else np.full(_N_DELTA, 1.0 / _N_DELTA)
         # Converged relative phase, held fixed for every probe point below. Falls back to 1.0+0j (real, positive) when a channel's amplitude is too small to define a phase
         phase = np.where(_abs > 1e-12, Delta_vec / np.where(_abs > 1e-12, _abs, 1.0), 1.0 + 0j)
 
-        eps_M = np.maximum(1e-4, np.abs(M) * 1e-3)
+        eps_M = np.maximum(1e-3, np.abs(M) * 1e-3)    # see compute_dF_dM_and_hessian
         eps_Q, _ = _q_fd_step(Q)
         eps_D = max(_HESS_DELTA_EPS_MIN, abs(Delta) * 1e-3)       # not ≤ |Δ|/2: at Δ = 0 that gave 1e-10 and a curvature that was pure rounding noise (F is even in Δ, so the stencil may straddle Δ = 0)
-        eps5 = np.array([eps_M[0], eps_M[1], eps_M[2], eps_Q, eps_D])
+        eps_x = np.concatenate((eps_M, [eps_Q, eps_D]))
 
         _dFc_ref = self._dFc_reference(target_doping, mu, g_t, g_J)
         mu_at = self._mu_cache(target_doping, M, Delta_vec, Quad67, mu, g_t, g_J)
 
-        def F(x5: np.ndarray) -> float:
-            m_vals     = x5[0:3]
-            q_val      = x5[3]
-            delta_val  = x5[4]
+        def F(x: np.ndarray) -> float:
+            m_vals     = x[:_N_MOM]
+            q_val      = x[_I_Q]
+            delta_val  = x[_I_D]
             d_vec      = phase * abs(delta_val) * Delta_frac
             _mu_i, _n_i = self._find_mu_for_density(target_doping, m_vals, q_val, d_vec, Quad67, mu_at(q_val)[0], g_t, g_J)
             F_bulk = self._canonical_free_energy(target_doping, m_vals, q_val, d_vec, Quad67, _mu_i, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache, mu_n=(_mu_i, _n_i))
             return F_bulk + (self._dF_cluster(m_vals, q_val, d_vec, Quad67, _mu_i, g_t, g_J)[0] - _dFc_ref)
 
-        x0 = np.array([M[0], M[1], M[2], Q, Delta])
-        F0, grad5, H = _fd_grad_hessian(F, x0, eps5, need_grad=True)
+        x0 = np.concatenate((np.asarray(M, dtype=float), [Q, Delta]))
+        F0, grad_x, H = _fd_grad_hessian(F, x0, eps_x, need_grad=True)
+        _P_gauge = _moment_gauge_projector(self.p._exchange_J_q(Q, g_J, np.pi, np.pi))
+        grad_x = np.asarray(grad_x, dtype=float).copy()
+        grad_x[:_N_MOM] = _P_gauge @ grad_x[:_N_MOM]
+        H = _stiffen_gauge(H, _P_gauge)
         _evals, _evecs = np.linalg.eigh(H)
 
         # beyond-MF correction at x0
         F_bulk_x0 = self._canonical_free_energy(target_doping, M, Q, Delta_vec, Quad67, mu, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache)
         
         t_eff = g_t * self.p.hopping_scale(Q)
-        _scales_h = np.array([_KICK_M_CLIP_ABS, _KICK_M_CLIP_ABS, _KICK_M_CLIP_ABS, 1.0, t_eff])
+        _scales_h = np.concatenate((np.full(_N_MOM, _KICK_M_CLIP_ABS), [1.0, t_eff]))
         _S_h = np.diag(_scales_h)
         _evals_scaled, _evecs_scaled = np.linalg.eigh(_S_h @ H @ _S_h)
         _idx_min_scaled = int(np.argmin(_evals_scaled))
         _physical_dir = _scales_h * _evecs_scaled[:, _idx_min_scaled]
 
-        _wsum = max(float(np.linalg.norm(_physical_dir[0:3])) + abs(_physical_dir[3]) + abs(_physical_dir[4]), 1e-12)
+        _wsum = max(float(np.linalg.norm(_physical_dir[:_N_MOM])) + abs(_physical_dir[_I_Q]) + abs(_physical_dir[_I_D]), 1e-12)
 
-        if   abs(_physical_dir[4]) / _wsum > _MODE_FRAC_DOMINANT:                     _mode = 'pure-SC'
-        elif abs(_physical_dir[3]) / _wsum > _MODE_FRAC_DOMINANT:                     _mode = 'pure-JT'
-        elif float(np.linalg.norm(_physical_dir[0:3])) / _wsum > _MODE_FRAC_DOMINANT: _mode = 'AFM-fluctuation'
+        if   abs(_physical_dir[_I_D]) / _wsum > _MODE_FRAC_DOMINANT:                     _mode = 'pure-SC'
+        elif abs(_physical_dir[_I_Q]) / _wsum > _MODE_FRAC_DOMINANT:                     _mode = 'pure-JT'
+        elif float(np.linalg.norm(_physical_dir[:_N_MOM])) / _wsum > _MODE_FRAC_DOMINANT: _mode = 'AFM-fluctuation'
         else:                                                                         _mode = 'mixed'
 
         _tol_scf = float(getattr(self.p, 'tol', 1e-4))
-        _step5 = _newton_step_psd(H, grad5)
-        _tol5 = np.maximum(_HESS_STEP_TOL_FACTOR * _tol_scf, _HESS_STEP_FRAC * np.abs(x0))
+        _step_x = _newton_step_psd(H, grad_x)
+        _tol_x = np.maximum(_HESS_STEP_TOL_FACTOR * _tol_scf, _HESS_STEP_FRAC * np.abs(x0))
         result = {
-            'grad5':              grad5,
-            'hessian5':           H.copy(),
-            'newton_step5':       _step5,
-            'step_tol5':          _tol5,
+            'grad_x':             grad_x,                      # gradient / Hessian / Newton step in the coordinates _HESS_NAMES
+            'hessian_x':          H.copy(),
+            'newton_step_x':      _step_x,
+            'step_tol_x':         _tol_x,
             'delta_probe_off':    bool(Delta <= _QQ_DELTA_THRESH),      # |Δ| = 0: the |Δ| direction is a boundary of the amplitude domain (F even in Δ), no stationarity statement there
             'Delta_frac':         Delta_frac,
             'F_bdg':              F0,
@@ -6431,7 +6822,7 @@ class RMFT_Solver:
             'physical_dir':       _physical_dir,
             'lambda_min':         float(_evals_scaled[_idx_min_scaled]),
             'mode':               _mode,
-            'frac_D':             float(abs(_physical_dir[4]) / _wsum),
+            'frac_D':             float(abs(_physical_dir[_I_D]) / _wsum),
         }
 
         if probe_all_delta:
@@ -6534,21 +6925,22 @@ class RMFT_Solver:
         nD, nX = len(aD), len(aX)
         n_act_D, n_act_X = int(np.sum(np.abs(Delta_vec) > _QQ_DELTA_THRESH)), int(np.sum(_score > _FULL_RELAX_XI_MIN))      # channels that carry weight; the relaxed sets above are the n_delta / n_xi largest of them
 
-        x0 = np.concatenate([[Q], M, Delta_vec[aD].real, Delta_vec[aD].imag, Quad67[aX].real, Quad67[aX].imag])      # z = [Q | M(3) | ReΔ | ImΔ | ReΞ | ImΞ]
+        x0 = np.concatenate([[Q], M, Delta_vec[aD].real, Delta_vec[aD].imag, Quad67[aX].real, Quad67[aX].imag])      # z = [Q | M(_N_MOM) | ReΔ | ImΔ | ReΞ | ImΞ]
         # step floor from the free-energy noise: the old absolute floors (1e-6 for Δ) gave Hessian noise 4·F_noise/h² ~ 1e2, i.e. λ_min(H_yy) = -85 and K_schur = ±1e1..1e8
         _h_noise = math.sqrt(4.0 * _FULL_RELAX_F_NOISE / _FULL_RELAX_H_NOISE)
         h = np.concatenate([[_q_fd_step(Q)[0]], np.maximum(max(1e-4, _h_noise), 1e-3 * np.abs(M)), np.maximum(max(1e-6, _h_noise), 1e-3 * np.abs(np.tile(Delta_vec[aD], 2))), np.maximum(max(1e-4, _h_noise), 1e-3 * np.abs(np.tile(Quad67[aX], 2)))])
 
+        _o = 1 + _N_MOM                                                                       # offset of the Δ block inside z
         _cache: Dict[bytes, Tuple[float, float, float]] = {}                                  # z → (F_tot, F_bulk, ΔF_cluster − ΔF_cluster(0)); the stencils revisit points (x0 and the ±h_Q points are shared)
 
         def _F_parts(z: np.ndarray) -> Tuple[float, float, float]:
             if (key := z.tobytes()) not in _cache:
                 Dz, Xz = Delta_vec.copy(), Quad67.copy()
-                Dz[aD] = z[4:4 + nD] + 1j * z[4 + nD:4 + 2 * nD]
-                Xz[aX] = z[4 + 2 * nD:4 + 2 * nD + nX] + 1j * z[4 + 2 * nD + nX:]
-                mu_z, n_z = self._find_mu_for_density(target_doping, z[1:4], float(z[0]), Dz, Xz, mu, g_t, g_J)
-                _Fb = self._canonical_free_energy(target_doping, z[1:4], float(z[0]), Dz, Xz, mu_z, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache, mu_n=(mu_z, n_z))
-                _Fc = self._dF_cluster(z[1:4], float(z[0]), Dz, Xz, mu_z, g_t, g_J)[0] - _ref
+                Dz[aD] = z[_o:_o + nD] + 1j * z[_o + nD:_o + 2 * nD]
+                Xz[aX] = z[_o + 2 * nD:_o + 2 * nD + nX] + 1j * z[_o + 2 * nD + nX:]
+                mu_z, n_z = self._find_mu_for_density(target_doping, z[1:_o], float(z[0]), Dz, Xz, mu, g_t, g_J)
+                _Fb = self._canonical_free_energy(target_doping, z[1:_o], float(z[0]), Dz, Xz, mu_z, g_t, g_J, V_JT_corr, Q_Eg2, vertex_cache, mu_n=(mu_z, n_z))
+                _Fc = self._dF_cluster(z[1:_o], float(z[0]), Dz, Xz, mu_z, g_t, g_J)[0] - _ref
                 _cache[key] = (_Fb + _Fc, _Fb, _Fc)
             return _cache[key]
 
@@ -6568,7 +6960,7 @@ class RMFT_Solver:
             _xp[_i] += h[_i]; _xm[_i] -= h[_i]
             _gp[:, _i] = (np.array(_F_parts(_xp)[1:]) - np.array(_F_parts(_xm)[1:])) / (2.0 * h[_i])
         _gp[:, 0] = np.array([1.0, -8.0, 8.0, -1.0]) @ np.array([_F_parts(x0 + k * hQ * np.eye(x0.size)[0])[1:] for k in (-2, -1, 1, 2)]) / (12.0 * hQ)
-        _gnames = (['Q', 'M_G6', 'M_G7a', 'M_G7b'] + [f"ReΔ[{_PAIR_BASIS_NAMES[i]}]" for i in aD] + [f"ImΔ[{_PAIR_BASIS_NAMES[i]}]" for i in aD]
+        _gnames = (['Q', *_MOM_NAMES] + [f"ReΔ[{_PAIR_BASIS_NAMES[i]}]" for i in aD] + [f"ImΔ[{_PAIR_BASIS_NAMES[i]}]" for i in aD]
                    + [f"ReΞ[{_PAIR_BASIS_NAMES[i]}]" for i in aX] + [f"ImΞ[{_PAIR_BASIS_NAMES[i]}]" for i in aX])
 
         gen_D = np.concatenate([-Delta_vec[aD].imag, Delta_vec[aD].real])                                    # U(1) generator, acts on the Δ block only (Ξ = ⟨particle-hole⟩ is gauge neutral)
@@ -6578,7 +6970,7 @@ class RMFT_Solver:
             B_D = Vt_D[1:].T
         else:
             B_D = np.eye(2 * nD)
-        B = _block_diag(np.eye(3), B_D, np.eye(2 * nX))
+        B = _block_diag(np.eye(_N_MOM), B_D, np.eye(2 * nX))
         Hyy, hyQ = B.T @ H[1:, 1:] @ B, B.T @ H[1:, 0]
         h_qy = np.asarray(hyQ, dtype=float).ravel()
         Hj = np.block([[np.array([[float(H[0, 0])]]), h_qy[None, :]], [h_qy[:, None], np.asarray(Hyy, dtype=float).reshape(h_qy.size, h_qy.size)]])
@@ -6625,7 +7017,7 @@ class RMFT_Solver:
 
         q_full, flat_bound, n_flat = _schur(Hyy, hyQ, noise_yy)
         _sub = lambda idx: float(H[0, 0] - _schur(H[1:, 1:][np.ix_(idx, idx)], H[1:, 0][idx], _fro(idx))[0]) if len(idx) else float(H[0, 0])
-        _idx_D = np.arange(3, 3 + 2 * nD)
+        _idx_D = np.arange(_N_MOM, _N_MOM + 2 * nD)
         K_D = float(H[0, 0] - _schur(B_D.T @ H[1:, 1:][np.ix_(_idx_D, _idx_D)] @ B_D, B_D.T @ H[1:, 0][_idx_D], _fro(_idx_D))[0]) if nD else float(H[0, 0])
         w_yy = np.linalg.eigvalsh(0.5 * (Hyy + Hyy.T)) if Hyy.size else np.array([1.0])
         step = B @ _newton_step_psd(Hyy, B.T @ g[1:], abs_floor=noise_yy) if Hyy.size else np.zeros(0)
@@ -6646,9 +7038,9 @@ class RMFT_Solver:
             'well_defined': bool(stationary and y_stable and flat_ok),
             'reason': reason,
             'K_frozen_full': float(H[0, 0]),
-            'K_schur_M': _sub(np.arange(3)),
+            'K_schur_M': _sub(np.arange(_N_MOM)),
             'K_schur_Delta': K_D,
-            'K_schur_Xi': _sub(np.arange(3 + 2 * nD, 3 + 2 * nD + 2 * nX)),
+            'K_schur_Xi': _sub(np.arange(_N_MOM + 2 * nD, _N_MOM + 2 * nD + 2 * nX)),
             'grad_Q': float(g[0]), 'step_y_max': float(np.max(np.abs(step))) if step.size else 0.0,
             'min_eig_yy': float(w_yy[0]),
             'fd_noise': {'F': float(_FULL_RELAX_F_NOISE), 'h_floor': float(_h_noise), 'H_element': float(4.0 * _FULL_RELAX_F_NOISE / _h_noise ** 2), 'H_yy_fro': noise_yy},
@@ -6681,6 +7073,14 @@ class RMFT_Solver:
         return np.kron(np.kron(mats[0], mats[1]), np.kron(mats[2], mats[3]))
 
     @staticmethod
+    def _embed_two_site_operator(op_pair: np.ndarray, siteA: int, siteB: int) -> np.ndarray:
+        sites = (siteA, siteB) + tuple(i for i in range(_CLUSTER_SIZE) if i not in (siteA, siteB))
+        H = np.kron(np.asarray(op_pair, dtype=complex), np.eye(_N_ORB**(_CLUSTER_SIZE - 2), dtype=complex))
+        positions = {site: i for i, site in enumerate(sites)}
+        perm = [positions[i] for i in range(_CLUSTER_SIZE)] + [ _CLUSTER_SIZE + positions[i] for i in range(_CLUSTER_SIZE)]
+        return H.reshape((_N_ORB,) * (2 * _CLUSTER_SIZE)).transpose(perm).reshape(_N_CLUSTER, _N_CLUSTER)
+
+    @staticmethod
     def _embed2(opA: np.ndarray, siteA: int, opB: np.ndarray, siteB: int) -> np.ndarray:
         """Embed a two-site operator opA⊗opB at sites siteA, siteB."""
         mats = [_I6, _I6, _I6, _I6]
@@ -6706,15 +7106,15 @@ class RMFT_Solver:
 
     def _project_kick_from_hessian(self, hessian_result: Dict, kick_scale: float, sign_ref: Optional[float] = None) -> np.ndarray:
         """
-        Convert a compute_hessian() result into a signed step vector [ΔM_Γ6, ΔM_Γ7a, ΔM_Γ7b, ΔQ, ΔΔ] along the most-unstable direction, scaled by kick_scale.
+        Convert a compute_hessian() result into a signed step vector [ΔM_Γ6, ΔM_Γ7a, ΔM_Γ7b, ΔM_Sint, ΔQ, ΔΔ] along the most-unstable direction, scaled by kick_scale.
         
-        sign_ref: if given, flip physical_dir so its Q-component (index 3) matches sign_ref, preserving the external initial_Q/Q sign convention.
+        sign_ref: if given, flip physical_dir so its Q-component (index _I_Q) matches sign_ref, preserving the external initial_Q/Q sign convention.
         
-        step[4] is the linear eigenvector projection of Δ. It is used directly for saddle-escape kicks, but NOT for cold-start seed sizing:
+        step[_I_D] is the linear eigenvector projection of Δ. It is used directly for saddle-escape kicks, but NOT for cold-start seed sizing:
         near weak-coupling SC instabilities, Δ ~ exp(-1/λ), so the linear projection can severely underestimate the physical seed magnitude.
         """
         edir = np.array(hessian_result['physical_dir'], dtype=float)
-        if sign_ref is not None and sign_ref * edir[3] < 0:
+        if sign_ref is not None and sign_ref * edir[_I_Q] < 0:
             edir = -edir
         return kick_scale * edir
 
@@ -6899,12 +7299,11 @@ class RMFT_Solver:
         templates = _pairing_templates(self.p.pair7b_basis)
         nT = len(T_grid)
 
-        M_per_T = np.zeros((nT, _N_PAIR_SECTORS), dtype=float)
+        M_per_T = np.zeros((nT, _N_MOM), dtype=float)
         mu_per_T = np.zeros(nT, dtype=float)
         n_per_T = np.zeros(nT, dtype=float)
         Q_per_T = np.zeros(nT, dtype=float)
         Quad67_per_T = np.zeros((nT, _N_QUAD67), dtype=complex)
-        lambda_lin_max_FS_per_T = np.zeros(nT, dtype=float)
         pair_symmetry = self._pair_symmetry()
         Lambda_sector_per_T = {key: np.full(nT, np.nan) for key in _PAIR_SECTORS}
         Lambda_irrep_per_T = {}
@@ -6959,10 +7358,7 @@ class RMFT_Solver:
                 cache_T = self.compute_pairing_kernel_and_build_cache(target_doping, M_T, Q_T, Quad_T, mu_T, g_t, g_J, Gamma_tau_T, V_JT_corr_T, V_cap_T)
                 V_irrep_T = np.asarray(cache_T['V_irrep_branch'], dtype=complex)
 
-                lambda_lin_max_FS_per_T[it] = float(cache_T['lambda_lin_max'])
-
-                g_Delta_s_T, g_Delta_ad_T, g_Delta_bd_T = self.estimate_gutzwiller_factors_occupation_based(
-                    target_doping, M_T, Q_T, Quad_T, mu_T, g_t, g_J)
+                g_Delta_s_T, g_Delta_ad_T, g_Delta_bd_T = self.estimate_gutzwiller_factors_occupation_based(target_doping, M_T, Q_T, Quad_T, mu_T, g_t, g_J)
                 g_by_branch = _block_gutzwiller_branch_vectors(g_Delta_s_T, g_Delta_ad_T, g_Delta_bd_T, g_t)
 
                 # B is block diagonal only between the independent orbital pair blocks.
@@ -7090,8 +7486,6 @@ class RMFT_Solver:
             'vec': vec0,
             'leading_channels': names,
             'complex_mode': complex_mode,
-            'lambda_lin_max_FS': float(lambda_lin_max_FS_per_T[ref_it]),
-            'lambda_lin_max_FS_per_T': lambda_lin_max_FS_per_T,
             'M_normal': M_per_T[ref_it].copy(),
             'mu_normal': float(mu_per_T[ref_it]),
             'n_normal': float(n_per_T[ref_it]),
@@ -7352,23 +7746,23 @@ class RMFT_Solver:
             _ratio = max(T_cross, T_spinodal) / max(min(T_cross, T_spinodal), 1e-30)
             if _ratio < 1.0 + _THRESHOLD_RATIO:
                 transition_order = 'second-order'
-                Tc, Delta_at_Tc, Q_at_Tc, Delta_jump = 0.5 * (T_cross + T_spinodal), D_cross, Q_cross, 0.0
+                Tc, Q_at_Tc, Delta_jump = 0.5 * (T_cross + T_spinodal), Q_cross, 0.0
             elif T_spinodal > T_cross:
                 # the SC branch extends ABOVE the free-energy crossing → metastable SC region → first-order transition; Tc is the crossing
                 transition_order = 'first-order'
-                Tc, Delta_at_Tc, Q_at_Tc, Delta_jump = T_cross, D_cross, Q_cross, D_cross
+                Tc, Q_at_Tc, Delta_jump = T_cross, Q_cross, D_cross
             else:
                 _scf_log("TC-WARN", f"⚠ T_cross ({T_cross*1e3:.2f} meV) > T_spinodal ({T_spinodal*1e3:.2f} meV) by more than {_THRESHOLD_RATIO:.0%} — unusual ordering. Using T_cross")
                 transition_order = 'first-order (verify: crossing > spinodal)'
-                Tc, Delta_at_Tc, Q_at_Tc, Delta_jump = T_cross, D_cross, Q_cross, D_cross
+                Tc, Q_at_Tc, Delta_jump = T_cross, Q_cross, D_cross
         elif T_cross > 0.0:
             transition_order = 'first-order' if D_cross > 0.1 * Delta0 else 'unknown'
-            Tc, Delta_at_Tc, Q_at_Tc, Delta_jump = T_cross, D_cross, Q_cross, D_cross
+            Tc, Q_at_Tc, Delta_jump = T_cross, Q_cross, D_cross
         elif T_spinodal > 0.0:
-            Tc, Delta_at_Tc, Q_at_Tc, Delta_jump = T_spinodal, D_spinodal, Q_spinodal, 0.0
+            Tc, Q_at_Tc, Delta_jump = T_spinodal, Q_spinodal, 0.0
             transition_order = 'second-order'
         else:
-            Tc, Delta_at_Tc, Q_at_Tc, Delta_jump = T_max, 0.0, 0.0, 0.0
+            Tc, Q_at_Tc, Delta_jump = T_max, 0.0, 0.0
             transition_order = 'unknown'
 
         # ── 7. stability of BOTH branches at the last winning point ───────────────
@@ -7414,7 +7808,7 @@ class RMFT_Solver:
             status = 'ok'
 
         if status in ('no_valid_points', 'sc_never_wins'):
-            Tc, Delta_at_Tc, Q_at_Tc, Delta_jump, transition_order = 0.0, 0.0, 0.0, 0.0, 'unknown'
+            Tc, Q_at_Tc, Delta_jump, transition_order = 0.0, 0.0, 0.0, 'unknown'
         gap_info = self._bcs_ratio_2D(sc_result, Tc, doping)
         combined_history = [('heating',) + h for h in heating_history]
         return {
@@ -7729,7 +8123,7 @@ class VectorizedBdG:
         self.g_Eg2     = solver.p.g_Eg2
         self.t_prime   = solver.p.t_prime
         self.t_dprime  = solver.p.t_dprime
-        self.Sz_stag_nambu_channels = solver.Sz_stag_nambu_channels
+        self.M_stag_nambu_channels = solver.M_stag_nambu_channels
     
     def _build_H_stack(self, kpts: np.ndarray, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, out: Optional[np.ndarray] = None, Q_Eg2: float = 0.0) -> np.ndarray:
         """
@@ -7773,11 +8167,12 @@ class VectorizedBdG:
         # (T_x(Q), T_y(Q)): the 6×6 NN-hopping operators in the Γ6⊕Γ7a⊕Γ7b basis. The Slater–Koster orbital weights are Q-independent; Q enters through the distance laws.
         Tx_op, Ty_op = tx_b * solver.p.hop_Wpi_x + solver.p.hop_Tdd_x, ty_b * solver.p.hop_Wpi_y + solver.p.hop_Tdd_y      # ligand-mediated (Q-dependent) + direct dd (Q-independent)
         
-        J_A1g_diag, J_B1g_scalar = solver.p.exchange_channels(Q, g_J)
+        J_A1g_tensor = solver.p.exchange_weiss_tensor(Q, g_J, solver.p.M_axis)
+        _, J_B1g_scalar = solver.p.exchange_channels(Q, g_J)
 
         # --- Local Hamiltonians (A/B sublattice), full 6×6 (Γ6⊕Γ7a⊕Γ7b) ---
-        H_A = solver.build_local_hamiltonian_for_bdg(+1.0, M, J_A1g_diag, mu, self.Z_afm_eff)
-        H_B = solver.build_local_hamiltonian_for_bdg(-1.0, M, J_A1g_diag, mu, self.Z_afm_eff)
+        H_A = solver.build_local_hamiltonian_for_bdg(+1.0, M, J_A1g_tensor, mu, self.Z_afm_eff)
+        H_B = solver.build_local_hamiltonian_for_bdg(-1.0, M, J_A1g_tensor, mu, self.Z_afm_eff)
 
         # --- k-dependent quantities ---
         _kx = kpts[:, 0]
@@ -7895,17 +8290,35 @@ class VectorizedBdG:
 
     def compute_channel_staggered_magnetizations(self, Q: float, Delta_vec: np.ndarray, mu: float, ev: np.ndarray, ec: np.ndarray) -> np.ndarray:
         """
-        Channel-resolved (Γ6, Γ7a, Γ7b) BdG staggered magnetization; the full unweighted S_z_stag trace
-        is exactly the sum of the three channel traces, since the channels orthogonally partition the 6 orbitals.
+        BdG staggered moments ⟨O_d⟩ of the _N_MOM static order parameters: the Γ6, Γ7a, Γ7b intradoublet S^{M_axis} blocks
+        (the channels orthogonally partition the 6 orbitals, so their sum is the intradoublet S^{M_axis}_stag trace) and the interdoublet S^{M_axis}.
         """
         solver = self.solver
         fn = _fermi_function(ev, solver.kT)
-        M_obs = np.zeros(_N_PAIR_SECTORS)
-        for c in range(_N_PAIR_SECTORS):
-            diag_qp = np.einsum('kan,ab,kbn->kn', ec.conj(), self.Sz_stag_nambu_channels[c], ec).real
+        M_obs = np.zeros(_N_MOM)
+        for c in range(_N_MOM):
+            diag_qp = np.einsum('kan,ab,kbn->kn', ec.conj(), self.M_stag_nambu_channels[c], ec).real
             exp_k = np.einsum('kn,kn->k', diag_qp, fn)
             M_obs[c] = float(np.dot(solver.k_weights, exp_k)) / 4.0
         return M_obs
+
+    def gap_map_raw(self, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, g_t: float, g_J: float, g_Delta_s: float, g_Delta_ad: float, g_Delta_bd: float, vertex_cache: dict, band_frames: np.ndarray) -> np.ndarray:
+        """Pure physical gap map Delta -> V·anom(Delta) with a FROZEN vertex (no seed guiding, EMA, mixing or jump limiter).
+
+        Used for the Arnoldi analysis of the true linear mode and for the amplitude fixed-point search.  The
+        odd-harmonic diagonal EMA of V used inside compute_gap_eq_vectorized is not applied (raw frozen vertex).
+        """
+        solver = self.solver
+        ev, ec = np.linalg.eigh(self._build_H_stack(solver.k_points, M, Q, np.asarray(Delta_vec, dtype=complex), Quad67, mu, g_t, g_J))
+        parts = _compute_pair_correlator(solver.k_weights, solver.Phi_irrep_k, ev, ec, solver.kT, Delta_vec, g_Delta_s, g_Delta_ad, g_Delta_bd, solver.p.pair7b_basis, band_frames, g_t=g_t, return_parts=True)
+        anom = np.asarray(parts['total'], dtype=complex).reshape(_N_GAP_BRANCHES, _N_BRANCH_IRREP)
+        V = np.asarray(vertex_cache['V_irrep_branch'], dtype=complex)
+        g_blk = _block_gutzwiller_branch_vectors(g_Delta_s, g_Delta_ad, g_Delta_bd, g_t)
+        out = np.zeros_like(anom)
+        for b in range(_N_GAP_BRANCHES):
+            ratio = np.sqrt(np.outer(g_blk[b], 1.0 / np.maximum(g_blk[b], 1e-12)))
+            out[b] = (V[b] * ratio) @ anom[b]
+        return out.reshape(-1)
 
     def compute_gap_eq_vectorized(self, target_doping: float, M: np.ndarray, Q: float, Delta_vec: np.ndarray, Quad67: np.ndarray, mu: float, t_eff: float, g_t: float, g_J: float, g_Delta_s: float, g_Delta_ad: float, g_Delta_bd: float, Gamma_tau: float, V_JT_corr: float, V_cap: float, det_afm_sc: float, solve_state: '_SolveState', ev: np.ndarray, ec: np.ndarray, vertex_cache: dict = None, verbose: bool = False) -> Tuple[np.ndarray, dict]:
         """Self-consistent nonlinear gap map in the fixed orbital (branch, Kramers matrix, harmonic) basis.
@@ -7982,7 +8395,6 @@ class VectorizedBdG:
         branch_lambda = np.asarray(vertex_cache['lambda_lin_max_by_branch'], dtype=float)
         branch_sector = np.asarray(vertex_cache['leading_sector_by_branch'], dtype=int)
         branch_vraw = np.asarray(vertex_cache['sector_vraw_branch'], dtype=complex)
-        branch_lam = np.asarray(vertex_cache['sector_lambda_branch'], dtype=float)
         for branch in range(_N_GAP_BRANCHES):
             if np.linalg.norm(seed_dirs[branch]) < 1e-14:
                 si = int(branch_sector[branch])
@@ -8037,7 +8449,7 @@ class VectorizedBdG:
 
         if verbose:
             _scf_log("PAIR-DIAG", f"  fixed-orbital gap map: N_branch={_N_GAP_BRANCHES}  N_Kramers={_N_PAIR_COMPONENTS}  N_harmonic={_N_IRREP}  N_Delta={_N_DELTA}")
-            _scf_log("PAIR-DIAG", f"  λ_FS={lambda_max:+.6f}  ||Δ_out||={np.linalg.norm(D_out):.4e}")
+            _scf_log("PAIR-DIAG", f"  λ_pair(gΔ)={lambda_max:+.6f}  ||Δ_out||={np.linalg.norm(D_out):.4e}")
             si_b1g = _PAIR_SECTORS.index((1, 1, 1))
             _lead_b = int(vertex_cache['leading_branch'])
             csp, cjt, ccx = (float(x) for x in vertex_cache['sector_C_branch'][_lead_b, si_b1g])
@@ -8046,10 +8458,8 @@ class VectorizedBdG:
                 lb1g = float(vertex_cache['sector_lambda_branch'][_lead_b, si_b1g])
             _scf_log("PAIR-DIAG", f"  B1g (p,mx,my)=(+1,+1,+1), sigma_d-odd: λ={lb1g:+.6f} spin={csp:+.6f} JT={cjt:+.6f} cross={ccx:+.6f}")
             _scf_log("PAIR-DIAG", f"  JT-only B1g FS-kernel eigenvalue={vertex_cache['lambda_JT_B1g_full']:+.6f}")
-            if vertex_cache.get('uncovered_sector') is not None:
-                _scf_log("PAIR-DIAG", f"  uncovered sector (library resolves <{_SECTOR_COVERED_MIN:.0%}): {_pair_sector_label(vertex_cache['uncovered_sector'])}  "
-                         f"λ={vertex_cache['lambda_uncovered_max']:+.6f}  (λ_lin_max={vertex_cache['lambda_lin_max']:+.6f}, λ_lin_max_all={vertex_cache['lambda_lin_max_all']:+.6f})"
-                         + ("  ⚠ exceeds λ_lin_max: the SCF cannot follow this channel" if vertex_cache['lambda_uncovered_exceeds'] else ""))
+            if vertex_cache.get('uncovered_sector') is not None and vertex_cache.get('lambda_uncovered_exceeds'):
+                _scf_log("PAIR-DIAG", f"  ⚠ strongest full-FS sector {_pair_sector_label(vertex_cache['uncovered_sector'])} is not resolved by the fixed-orbital pair library")
             _xi_fs = vertex_cache.get('xi_normal')
             _fs_idx = vertex_cache.get('fs_idx')
             if _xi_fs is not None and _fs_idx is not None:
@@ -8123,16 +8533,14 @@ class VectorizedBdG:
             covered = bool(res_all[si] >= _SECTOR_COVERED_MIN)
             res_txt = (f"{res_all[si]:.1%}[{names[carrier]}]" if covered else f"{res_all[si]:.1%}  ⚠ UNCOVERED by the library")
             lines.append(
-                f"   {_pair_sector_label(key):<34} lambda={lam[si]:+.5f}  lambda2={lam2[si]:+.5f}{deg_txt} "
+                f"   {_pair_sector_label(key):<34} λ_pair(gΔ)={lam[si]:+.5f}  λ₂={lam2[si]:+.5f}{deg_txt} "
                 f"spin={cspin:+.5f} JT={cjt:+.5f} cross={ccross:+.5f} "
                 f"resolved={res_txt} Kramers[{component_txt}]{sd_txt}")
         empty = [_pair_sector_label(k) for si, k in enumerate(keys) if not np.isfinite(lam[si])]
         if empty:
             lines.append("  empty on the FS (no intraband pair state): " + "; ".join(empty))
-        if cache.get('uncovered_sector') is not None:
-            lines.append(f"  uncovered: {_pair_sector_label(cache['uncovered_sector'])} λ={float(cache['lambda_uncovered_max']):+.5f} "
-                         f"vs λ_lin_max={float(cache['lambda_lin_max']):+.5f}"
-                         + ("  ⚠ the library cannot follow the strongest uncovered channel" if cache.get('lambda_uncovered_exceeds') else ""))
+        if cache.get('uncovered_sector') is not None and cache.get('lambda_uncovered_exceeds'):
+            lines.append(f"  ⚠ the strongest full-FS mode is in {_pair_sector_label(cache['uncovered_sector'])}, outside the covered fixed-orbital pair library")
         return lines
 
 def plot_ground_state_comparison(results: Dict[str, dict], labels: Optional[Dict[str, str]] = None):
@@ -8213,28 +8621,28 @@ if __name__ == "__main__":
     """, flush=True)
 
     params = ModelParams(
-        t_pd             = 0.520,
-        t_prime_ratio    = -0.170,
-        t_dprime_ratio   = 0.040,
-        U_dd             = 2.450,
-        lambda_soc       = 0.035,
+        t_pd             = 0.465,
+        t_prime_ratio    = -0.169,
+        t_dprime_ratio   = 0.036,
+        U_dd             = 2.440,
+        lambda_soc       = 0.036,
         Delta_tetra      = -0.012,
-        g_JT             = 0.160,
-        K_lattice        = 9.000,
+        g_JT             = 0.170,
+        K_lattice        = 8.800,
         g_Eg2            = 0.050,
         K_lattice_Eg2    = 13.000,
-        Delta_CT         = 1.800,
+        Delta_CT         = 1.810,
         Delta_B1g_static = 0.0,
         hybrid_scale     = 5.000,
-        Upp_ratio_bare   = 0.500,
-        J_H_ratio        = 0.16,
+        Upp_ratio_bare   = 0.600,
+        J_H_ratio        = 0.142,
         M_eff            = 20.0,
         kT               = 0.019,
         M_axis           = 'z',
         tol              = 1e-4,
         )
 
-    target_doping = 0.135
+    target_doping = 0.133
     doping_margin = 0.20          # scan covers target ± 20 %
     min_doping    = max(target_doping * (1.0 - doping_margin), _G_T_COHERENCE_MIN / (2.0 - _G_T_COHERENCE_MIN))
     max_doping    = target_doping * (1.0 + doping_margin)
@@ -8256,7 +8664,7 @@ if __name__ == "__main__":
         f"  J-chain(Γ6): κ̄_G6={params.kappa_doublets[0]*1000:.2f} meV [mean x/y, {params.M_axis}-axis Weiss component; pairing uses full Jαβ]  "
         f"c_x(G6)=[{params.c_tensors_x[0,0,0]*1000:.2f},{params.c_tensors_x[0,1,1]*1000:.2f},{params.c_tensors_x[0,2,2]*1000:.2f}] meV; "
         f"c_y(G6)=[{params.c_tensors_y[0,0,0]*1000:.2f},{params.c_tensors_y[0,1,1]*1000:.2f},{params.c_tensors_y[0,2,2]*1000:.2f}] meV; "
-        f"g_J={g_J:.3f}  → single-bond ×Z_afm_eff: J_q(π,π)={J_q[0]*1000:.1f} meV")
+        f"g_J={g_J:.3f}  → single-bond ×Z_afm_eff: J_q,Γ6Γ6(π,π)={J_q[0,0]*1000:.1f} meV  J_q,SintSint(π,π)={J_q[_I_M_INT,_I_M_INT]*1000:.1f} meV  J_q,Γ6Sint(π,π)={J_q[0,_I_M_INT]*1000:.1f} meV")
 
     bandwidth = _RPA_BW_FACTOR * g_t * params.hopping_scale(0.0)
     E_G7b = params.Delta_CF + params.g7split
@@ -8439,7 +8847,6 @@ if __name__ == "__main__":
         _scf_log("TC-PRELIM",
             f"  Tc₂(linearized gap eq)={_tc_lin['Tc']*1000:.2f} meV"
             f"  ({_tc_lin['Tc']*_EV_TO_K:.1f} K)  status={_tc_lin['status']}"
-            f"  λ_FS={_tc_lin['lambda_lin_max_FS']:.4f}"
             f"{'  ⚠ complex mode' if _tc_lin['complex_mode'] else ''}"
             f"  Λ(kT={solver_ref.kT*_EV_TO_K:.0f} K)={_Lam58:.2f};  leading channels {_tc_lin['leading_channels']}")
         if _tc_lin['status'] in ('below', 'above'):
